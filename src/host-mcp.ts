@@ -1,4 +1,4 @@
-/** 给 host（现在是 OpenCode 里的 Astra）用的 MCP 服务（stdio）：管理 worker（现在是 Codex CLI 里的 Sol），有事还能问 supervisor。 */
+/** 给 host（宿主，OpenCode）用的 MCP 服务（stdio）：管理 worker（劳务派遣，Codex CLI），有事还能问 supervisor。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
@@ -34,7 +34,7 @@ server.registerTool(
   {
     title: "派活给 worker",
     description:
-      "把一块活派给 worker（劳务派遣，现在是 Codex CLI 里的 Sol）：调查、实现、验证或审查。worker 在 directory 里干活，" +
+      "把一块活派给 worker（劳务派遣，运行在 Codex CLI 里）：调查、实现、验证或审查。worker 在 directory 里干活，" +
       "默认可以改该目录里的文件、跑命令，但不会等人审批。新力工要给 directory；接着同一个力工干就带上 worker。" +
       "默认最多等 20 秒，没干完就返回「还在干」，之后用 worker_wait 继续等。等你拿到回话要自己核对结果。",
     inputSchema: {
@@ -133,7 +133,7 @@ server.registerTool(
   {
     title: "问 supervisor",
     description:
-      "小决策直接问 supervisor（督工智能体，现在是 Miyu）：把问题和判断需要的最小上下文写清楚，它会借派活的那次等待把答复带回来。" +
+      "小决策直接问 supervisor（督工智能体）：把问题和判断需要的最小上下文写清楚，它会借派活的那次等待把答复带回来。" +
       "supervisor 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
       "默认最多等 60 秒，没回就返回询问 id，再用 supervisor_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
     inputSchema: {

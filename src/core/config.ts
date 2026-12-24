@@ -12,7 +12,7 @@ const label = (fallback: string) => z.string().min(1).max(40).default(fallback)
 const supervisorSchema = z
   .strictObject({
     backend: z.literal("miyu").default("miyu"),
-    label: label("Miyu"),
+    label: label("督工"),
     session: z.literal("caller").default("caller"),
     ask_wait_seconds: wait(60),
     wait_seconds: wait(60),
@@ -23,7 +23,7 @@ const supervisorSchema = z
 const hostSchema = z
   .strictObject({
     backend: z.literal("opencode").default("opencode"),
-    label: label("Astra"),
+    label: label("宿主"),
     service_file: z.string().default(""),
     session: z.literal("per_task").default("per_task"),
     reply_wait_seconds: wait(20),
@@ -46,7 +46,7 @@ const hostSchema = z
 const workerSchema = z
   .strictObject({
     backend: z.literal("codex").default("codex"),
-    label: label("Sol"),
+    label: label("力工"),
     session: z.literal("per_worker").default("per_worker"),
     dispatch_wait_seconds: wait(20),
     wait_seconds: wait(60),

@@ -10,6 +10,8 @@
 - `src/cli.ts` 改用 `commander` 解析子命令，保留 `supervisor-mcp`、`host-mcp`，并新增 `check-release [tag]`；不填标签时读取 `GITHUB_REF_NAME`。不带参数或 `--help` 打印帮助，未知子命令返回非零退出码。
 - 删除 `scripts/check-release.mjs` 和 `pnpm check:release`，把发布检查迁入 `src/commands/check-release.ts`，由 `okashi check-release` 调用；`.github/workflows/publish.yml` 改为先构建再运行 `node dist/cli.js check-release "$GITHUB_REF_NAME"`。
 - `package.json` 只保留开发者向脚本：`build`、`typecheck`、`test` 和发布生命周期 `prepublishOnly`；新增运行期依赖 `commander@^14.0.3`（支持 `engines.node >= 20`）。
+- 重写 `README.md`，按当前实现说明角色、npx 启动、配置、MCP 工具、协作流程、CLI 子命令、目录结构和开发验证，不再写具体智能体名称。
+- 清理代码、默认标签、提示文案、`config.example.toml`、`package.json` 描述和测试注释中写死的具体智能体名称；默认 `label` 改为「督工」「宿主」「力工」，回话与提问文案继续取配置里的 `label`。
 
 ## 兼容性与迁移
 
@@ -17,6 +19,8 @@
 - 构建后的 `dist/supervisor-mcp.js` 和 `dist/host-mcp.js` 入口路径保持不变，仍可直接用 `node` 启动。
 - 本地发版检查从 `pnpm check:release v<版本>` 改为 `node dist/cli.js check-release v<版本>`（或在仓库内构建后运行 `okashi check-release`）；CI 工作流已同步。
 - 内部模块编译路径从 `dist/<模块>.js` 变为 `dist/core/<模块>.js`，仓库测试已同步；对外只承诺 `bin`、`dist/cli.js` 子命令和两个 MCP 入口，未提供内部模块的公开导入接口。
+- 配置兼容：三个槽位的 `backend` 默认值与允许值保持不变（配置里的后端标识沿用原值），默认绑定关系、等待参数、存储格式和已有配置都不受影响；只有未显式配置 `label` 时，默认显示标签从原具体名称变为「督工」「宿主」「力工」，需要旧称呼可在配置里设置 `label`。
+- 历史 `CHANGELOG/entries/` 按原记录保留，不回改已有条目；`AGENTS.md` 未改动。
 
 ## 验证
 
@@ -24,3 +28,5 @@
 - `node dist/cli.js`、`node dist/cli.js --help`、`node dist/cli.js host-mcp`（列出 6 个工具）、未知子命令退出码 1 均符合预期。
 - `node dist/cli.js check-release v0.1.1` 通过；版本不一致、格式错误、缺少标签和设置 `GITHUB_REF_NAME=v0.1.1` 的行为符合预期。
 - 清理 `dist/` 后重新构建通过；`npm pack --dry-run` 列出 14 个文件；在临时目录实际安装打包产物后，包内 `dist/cli.js --help` 和 `node_modules/.bin/okashi --help` 均可运行。
+- README 改写后检查相对链接存在；除保留的历史条目、`AGENTS.md` 和后端配置标识外，源码、配置样例、测试与 README 中无具体智能体名称残留。
+- 改动默认标签后重新执行 `pnpm typecheck`、`pnpm build`、`pnpm test`（7 个用例）通过。

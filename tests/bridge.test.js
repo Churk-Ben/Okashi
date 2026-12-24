@@ -30,7 +30,7 @@ async function call(client, name, args) {
   return out
 }
 
-test("新任务：转达后收到 Astra 的回话，并记进任务", async () => {
+test("新任务：转达后收到 host 的回话，并记进任务", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 40 })
   const client = await openClient(fake)
   try {
@@ -64,7 +64,7 @@ test("新任务：转达后收到 Astra 的回话，并记进任务", async () =
   }
 })
 
-test("Astra 还没回时返回还在跑，之后用 okashi_wait 取回话", async () => {
+test("host 还没回时返回还在跑，之后用 okashi_wait 取回话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 250 })
   const client = await openClient(fake)
   try {
@@ -89,12 +89,12 @@ test("Astra 还没回时返回还在跑，之后用 okashi_wait 取回话", asyn
   }
 })
 
-test("Astra 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
+test("host 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 2000 })
   const client = await openClient(fake)
   process.env.OKASHI_HOME = fake.home
   try {
-    // 假装 Astra 还在干活（会话一直忙到 2 秒后），中途问 Miyu 一个小决策。
+    // 假装 host 还在干活（会话一直忙到 2 秒后），中途问 supervisor 一个小决策。
     const delegated = call(client, "okashi_delegate", {
       message: "小决策测试",
       directory: "E:/fake/project",
@@ -117,7 +117,7 @@ test("Astra 中途提问：转达提前带回问题，回答后继续等到回�
     const asking = askSupervisor({ question: "要不要动 X？", task: taskID, waitSeconds: 10 })
 
     const out = await delegated
-    assert.match(out, /Astra 中途在问你/)
+    assert.match(out, /宿主 中途在问你/)
     assert.match(out, /要不要动 X？/)
     const qid = out.match(/q_[0-9a-f]{8}/)[0]
 

@@ -1,4 +1,4 @@
-/** 力工：host 通过它把活派给 worker（现在是 Codex CLI 里的 Sol），再等回话。 */
+/** 力工：host 通过它把活派给 worker（Codex CLI），再等回话。 */
 
 import { Codex, type ThreadOptions } from "@openai/codex-sdk"
 import { clampWait, loadConfig, type Config } from "./config.js"

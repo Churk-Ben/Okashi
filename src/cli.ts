@@ -5,20 +5,20 @@ import { Command } from "commander"
 
 const program = new Command()
   .name("okashi")
-  .description("连接 Miyu、OpenCode 与 Codex CLI 的命令行入口")
+  .description("连接 supervisor、OpenCode 与 Codex CLI 的命令行入口")
   .helpOption("-h, --help", "显示帮助")
   .helpCommand("help [command]", "显示子命令帮助")
 
 program
   .command("supervisor-mcp")
-  .description("给 supervisor（现在是 Miyu）用的 MCP 服务（stdio）")
+  .description("给 supervisor（督工）用的 MCP 服务（stdio）")
   .action(async () => {
     await import("./supervisor-mcp.js")
   })
 
 program
   .command("host-mcp")
-  .description("给 host（现在是 OpenCode）用的 MCP 服务（stdio）")
+  .description("给 host（宿主，OpenCode）用的 MCP 服务（stdio）")
   .action(async () => {
     await import("./host-mcp.js")
   })
