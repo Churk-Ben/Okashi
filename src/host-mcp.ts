@@ -3,9 +3,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
-import { askSupervisor, waitAnswer, type AskResult } from "./ask.js"
-import { loadConfig } from "./config.js"
-import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./worker.js"
+import { askSupervisor, waitAnswer, type AskResult } from "./core/ask.js"
+import { loadConfig } from "./core/config.js"
+import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./core/worker.js"
 
 const VERSION = "0.1.0"
 

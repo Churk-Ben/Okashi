@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { loadConfig } from "../dist/config.js"
+import { loadConfig } from "../dist/core/config.js"
 
 async function configFile(text) {
   const dir = await mkdtemp(join(tmpdir(), "okashi-config-"))

@@ -3,9 +3,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
-import { answerQuestion } from "./ask.js"
-import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./bridge.js"
-import { loadConfig } from "./config.js"
+import { answerQuestion } from "./core/ask.js"
+import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./core/bridge.js"
+import { loadConfig } from "./core/config.js"
 
 const VERSION = "0.1.0"
 

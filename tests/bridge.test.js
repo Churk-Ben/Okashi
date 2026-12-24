@@ -8,13 +8,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
 
-const mcpEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "supervisor-mcp.js")
+const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
 
 async function openClient(fake) {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [mcpEntry],
+    args: [cliEntry, "supervisor-mcp"],
     env: { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile },
     stderr: "inherit",
   })
@@ -113,7 +113,7 @@ test("Astra 中途提问：转达提前带回问题，回答后继续等到回�
     }
     assert.ok(taskID, "应该有任务的 waitingSince")
 
-    const { askSupervisor } = await import("../dist/ask.js")
+    const { askSupervisor } = await import("../dist/core/ask.js")
     const asking = askSupervisor({ question: "要不要动 X？", task: taskID, waitSeconds: 10 })
 
     const out = await delegated
