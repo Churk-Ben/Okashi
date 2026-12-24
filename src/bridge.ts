@@ -1,7 +1,7 @@
-/** 转达与收话：Miyu 的话送进绑定的 OpenCode 会话，Astra 的回话写回任务记录。 */
+/** 转达与收话：Miyu 的话送进绑定的 OpenCode 会话，Astra 的回话写回任务记录；等的时候把 Astra 的提问带出来。 */
 
 import { OpenCode, latestReply } from "./opencode.js"
-import { listTasks, loadTask, newTask, saveTask, type Task } from "./store.js"
+import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
 
 export interface DelegateInput {
   /** 要转给 Astra 的话：现象、目标、限制、授权范围。 */
@@ -12,6 +12,8 @@ export interface DelegateInput {
   task?: string
   /** 新任务的标题；不填就从第一句话里截。 */
   title?: string
+  /** 发这条转达的 Miyu 父会话 ID；Astra 问小决策时回到这里。 */
+  miyuSession?: string
   /** 这次最多同步等多少秒；0 表示发完就返回。默认 20，最多 300。 */
   waitSeconds?: number
 }
@@ -19,6 +21,8 @@ export interface DelegateInput {
 export interface DelegateResult {
   task: Task
   reply?: string
+  /** Astra 中途问 Miyu 的小决策；带回去让 Miyu 用 okashi_answer 回答。 */
+  question?: Question
   stillRunning: boolean
 }
 
@@ -38,23 +42,37 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
 }
 
-/** 等会话空闲并取回 since 之后最新的一条助手正文；到时间还没有就返回 undefined。 */
-async function waitForReply(oc: OpenCode, task: Task, since: number, timeoutMs: number): Promise<string | undefined> {
+/** 这个任务自 since 起有没有 Astra 留下的、还没回答的询问。 */
+async function waitingQuestion(taskID: string, since: number): Promise<Question | undefined> {
+  const questions = await listQuestions()
+  return questions.find((q) => q.taskID === taskID && q.status === "waiting" && q.createdAt >= since)
+}
+
+/** 等会话空闲并取回 since 之后最新的一条助手正文；中途 Astra 提问就先带问题回去。 */
+async function waitForReply(
+  oc: OpenCode,
+  task: Task,
+  since: number,
+  timeoutMs: number,
+): Promise<{ reply?: string; question?: Question }> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
+    const question = await waitingQuestion(task.id, since)
+    if (question) return { question }
     const remaining = deadline - Date.now()
     try {
-      await oc.waitIdle(task.sessionID, Math.min(remaining, 30_000))
+      // 长轮询拿短一点，隔一会儿就看一眼 Astra 是不是半路来问问题了。
+      await oc.waitIdle(task.sessionID, Math.min(remaining, 1000))
     } catch (error) {
       if (isTimeout(error)) continue
       throw error
     }
     const reply = latestReply(await oc.messages(task.sessionID), since)
-    if (reply) return reply
+    if (reply) return { reply }
     // wait 在会话空闲时会立刻返回；刚发完消息时 Agent 可能还没开始跑，稍等一下再问。
     await sleep(Math.min(500, Math.max(0, deadline - Date.now())))
   }
-  return undefined
+  return { question: await waitingQuestion(task.id, since) }
 }
 
 async function recordReply(task: Task, reply: string): Promise<void> {
@@ -85,26 +103,38 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)
   }
+  if (input.miyuSession !== undefined && task.miyuSession !== input.miyuSession) {
+    task.miyuSession = input.miyuSession
+    await saveTask(task)
+  }
 
   const sentAt = Date.now()
   task.turns.push({ role: "miyu", text: message, at: sentAt })
   task.status = "running"
+  task.waitingSince = sentAt
   await saveTask(task)
 
   try {
     await oc.prompt(task.sessionID, message)
   } catch (error) {
     task.status = "failed"
+    task.waitingSince = undefined
     await saveTask(task)
     throw error
   }
 
-  const reply = await waitForReply(oc, task, sentAt, clampSeconds(input.waitSeconds, 20) * 1000)
-  if (reply) await recordReply(task, reply)
-  return { task, reply, stillRunning: reply === undefined }
+  try {
+    const { reply, question } = await waitForReply(oc, task, sentAt, clampSeconds(input.waitSeconds, 20) * 1000)
+    if (question) return { task, question, stillRunning: true }
+    if (reply) await recordReply(task, reply)
+    return { task, reply, stillRunning: reply === undefined }
+  } finally {
+    task.waitingSince = undefined
+    await saveTask(task)
+  }
 }
 
-/** 继续等某个任务里 Astra 的回话。 */
+/** 继续等某个任务里 Astra 的回话；中途 Astra 提问也先带问题回去。 */
 export async function waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult> {
   const task = await loadTask(taskID)
   if (!task) throw new Error(`没有这个任务：${taskID}`)
@@ -114,9 +144,17 @@ export async function waitTask(taskID: string, waitSeconds?: number): Promise<De
   if (recorded) return { task, reply: recorded.text, stillRunning: false }
 
   const oc = await OpenCode.connect()
-  const reply = await waitForReply(oc, task, since, clampSeconds(waitSeconds, 60) * 1000)
-  if (reply) await recordReply(task, reply)
-  return { task, reply, stillRunning: reply === undefined }
+  task.waitingSince = Date.now()
+  await saveTask(task)
+  try {
+    const { reply, question } = await waitForReply(oc, task, since, clampSeconds(waitSeconds, 60) * 1000)
+    if (question) return { task, question, stillRunning: true }
+    if (reply) await recordReply(task, reply)
+    return { task, reply, stillRunning: reply === undefined }
+  } finally {
+    task.waitingSince = undefined
+    await saveTask(task)
+  }
 }
 
 export interface TaskView {

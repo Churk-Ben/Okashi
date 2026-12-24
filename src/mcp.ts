@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
+import { answerQuestion } from "./ask.js"
 import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./bridge.js"
 
 const VERSION = "0.1.0"
@@ -20,8 +21,15 @@ function failure(error: unknown): ToolResult {
 }
 
 function render(result: DelegateResult): string {
-  const { task, reply } = result
+  const { task, reply, question } = result
   const head = `任务 ${task.id}《${task.title}》，OpenCode 会话 ${task.sessionID}，状态 ${task.status}。`
+  if (question) {
+    return (
+      `${head}\n` +
+      `Astra 中途在问你（询问 ${question.id}）：\n${question.question}\n` +
+      `请直接用 okashi_answer 回答它（question: "${question.id}", answer: "你的答复"）；答完可以再用 okashi_wait 等 Astra 的结果。`
+    )
+  }
   if (reply) return `${head}\nAstra 的回话：\n${reply}`
   return `${head}\n已经把话转给 Astra，还在跑。稍后用 okashi_wait 取回话。`
 }
@@ -33,19 +41,51 @@ server.registerTool(
     description:
       "把用户的现象、目标、限制和授权范围转给 OpenCode 会话里的 Astra（负责工程调度的人），并尽量带回它的回话。" +
       "新任务要给 directory（Astra 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
-      "默认最多等 20 秒，Astra 没回就返回「还在跑」，之后用 okashi_wait 继续等。",
+      "默认最多等 20 秒，Astra 没回就返回「还在跑」，之后用 okashi_wait 继续等。" +
+      "在 Miyu 里调用时带上 miyu_session（当前会话 ID），任务会记下父会话，Astra 需要问你小决策时才能投递回来。",
     inputSchema: {
       message: z.string().describe("要转给 Astra 的话：原意、限制、授权范围，不要混进你自己的建议"),
       directory: z.string().optional().describe("新任务必填：OpenCode 会话所在的项目目录"),
       task: z.string().optional().describe("已有任务的 ID；不填就新开一个任务"),
       title: z.string().optional().describe("新任务的标题；不填从第一句话截"),
+      miyu_session: z
+        .string()
+        .optional()
+        .describe("发这条转达的 Miyu 会话 ID（环境里的 <session id=\"…\">）；记进任务，Astra 问小决策时投递回这个会话"),
       wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 20，最多 300；0 表示发完就回"),
     },
   },
-  async ({ message, directory, task, title, wait_seconds }) => {
+  async ({ message, directory, task, title, miyu_session, wait_seconds }) => {
     try {
-      const result = await delegate({ message, directory, task, title, waitSeconds: wait_seconds })
+      const result = await delegate({
+        message,
+        directory,
+        task,
+        title,
+        miyuSession: miyu_session,
+        waitSeconds: wait_seconds,
+      })
       return text(render(result))
+    } catch (error) {
+      return failure(error)
+    }
+  },
+)
+
+server.registerTool(
+  "okashi_answer",
+  {
+    title: "回答 Astra 的提问",
+    description: "回答 Astra 在任务中途通过 miyu_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 Astra。",
+    inputSchema: {
+      question: z.string().describe("询问 id（okashi_delegate / okashi_wait 返回的 q_ 开头那个）"),
+      answer: z.string().describe("给 Astra 的答复：结论、限制、或要不要等挼挼确认"),
+    },
+  },
+  async ({ question, answer }) => {
+    try {
+      const done = await answerQuestion(question, answer)
+      return text(`已把答复送给 Astra（询问 ${done.id}）。`)
     } catch (error) {
       return failure(error)
     }

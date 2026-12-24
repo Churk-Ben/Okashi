@@ -1,7 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readdir, readFile } from "node:fs/promises"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { dirname, join } from "node:path"
+import { dirname } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
@@ -82,6 +84,52 @@ test("Astra 还没回时返回还在跑，之后用 okashi_wait 取回话", asyn
     const again = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
     assert.match(again, /收到：启动慢了/)
   } finally {
+    await client.close()
+    await fake.close()
+  }
+})
+
+test("Astra 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
+  const fake = await startFakeOpenCode({ replyDelayMs: 2000 })
+  const client = await openClient(fake)
+  process.env.OKASHI_HOME = fake.home
+  try {
+    // 假装 Astra 还在干活（会话一直忙到 2 秒后），中途问 Miyu 一个小决策。
+    const delegated = call(client, "okashi_delegate", {
+      message: "小决策测试",
+      directory: "E:/fake/project",
+      miyu_session: "01a2a37d-test",
+      wait_seconds: 15,
+    })
+
+    let taskID
+    for (let i = 0; i < 50 && !taskID; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const names = await readdir(join(fake.home, "tasks")).catch(() => [])
+      const task = names.find((name) => name.endsWith(".json"))
+      if (!task) continue
+      const record = JSON.parse(await readFile(join(fake.home, "tasks", task), "utf8"))
+      if (record.waitingSince) taskID = record.id
+    }
+    assert.ok(taskID, "应该有任务的 waitingSince")
+
+    const { askMiyu } = await import("../dist/ask.js")
+    const asking = askMiyu({ question: "要不要动 X？", task: taskID, waitSeconds: 10 })
+
+    const out = await delegated
+    assert.match(out, /Astra 中途在问你/)
+    assert.match(out, /要不要动 X？/)
+    const qid = out.match(/q_[0-9a-f]{8}/)[0]
+
+    await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
+    const answer = await asking
+    assert.equal(answer.answer, "先别动 X")
+
+    const waited = await call(client, "okashi_wait", { task: taskID, wait_seconds: 10 })
+    assert.match(waited, /状态 replied/)
+    assert.match(waited, /收到：小决策测试/)
+  } finally {
+    delete process.env.OKASHI_HOME
     await client.close()
     await fake.close()
   }
