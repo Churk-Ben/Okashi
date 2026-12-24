@@ -1,11 +1,11 @@
-/** 给 supervisor（现在是 Miyu）用的 MCP 服务（stdio）：把话转给 host（现在是 OpenCode 里的 Astra），再把回话收回来。 */
+/** 给 supervisor（门户）用的 MCP 服务（stdio）：把话转给 host（宿主，OpenCode），再把回话收回来。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
-import { answerQuestion } from "./ask.js"
-import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./bridge.js"
-import { loadConfig } from "./config.js"
+import { answerQuestion } from "./core/ask.js"
+import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./core/bridge.js"
+import { loadConfig } from "./core/config.js"
 
 const VERSION = "0.1.0"
 
@@ -40,7 +40,7 @@ server.registerTool(
   {
     title: "转给 host",
     description:
-      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，现在是 OpenCode 里的 Astra），并尽量带回它的回话。" +
+      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，运行在 OpenCode 里），并尽量带回它的回话。" +
       "新任务要给 directory（host 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
       "默认最多等 20 秒，host 没回就返回「还在跑」，之后用 okashi_wait 继续等。" +
       "调用时带上 supervisor_session（当前会话 ID），任务会记下 supervisor 父会话，host 需要问你小决策时才能投递回来。",
@@ -52,7 +52,9 @@ server.registerTool(
       supervisor_session: z
         .string()
         .optional()
-        .describe("发这条转达的 supervisor 会话 ID（环境里的 <session id=\"…\">）；记进任务，host 问小决策时回到这个会话"),
+        .describe(
+          '发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；记进任务，host 问小决策时回到这个会话',
+        ),
       wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 20，最多 300；0 表示发完就回"),
     },
   },
@@ -77,7 +79,8 @@ server.registerTool(
   "okashi_answer",
   {
     title: "回答 host 的提问",
-    description: "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 host。",
+    description:
+      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 host。",
     inputSchema: {
       question: z.string().describe("询问 id（okashi_delegate / okashi_wait 返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),

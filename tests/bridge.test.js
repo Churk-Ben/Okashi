@@ -8,13 +8,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
 
-const mcpEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "supervisor-mcp.js")
+const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
 
 async function openClient(fake) {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [mcpEntry],
+    args: [cliEntry, "supervisor-mcp"],
     env: { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile },
     stderr: "inherit",
   })
@@ -30,7 +30,7 @@ async function call(client, name, args) {
   return out
 }
 
-test("新任务：转达后收到 Astra 的回话，并记进任务", async () => {
+test("新任务：转达后收到 host 的回话，并记进任务", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 40 })
   const client = await openClient(fake)
   try {
@@ -55,7 +55,11 @@ test("新任务：转达后收到 Astra 的回话，并记进任务", async () =
     assert.ok(list.includes(id))
 
     // 同一个任务的后续追问走同一个会话。
-    const next = await call(client, "okashi_delegate", { task: id, message: "只改重复读取配置的地方。", wait_seconds: 5 })
+    const next = await call(client, "okashi_delegate", {
+      task: id,
+      message: "只改重复读取配置的地方。",
+      wait_seconds: 5,
+    })
     assert.match(next, /收到：只改重复读取配置的地方/)
     assert.equal(fake.sessions.size, 1)
   } finally {
@@ -64,7 +68,7 @@ test("新任务：转达后收到 Astra 的回话，并记进任务", async () =
   }
 })
 
-test("Astra 还没回时返回还在跑，之后用 okashi_wait 取回话", async () => {
+test("host 还没回时返回还在跑，之后用 okashi_wait 取回话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 250 })
   const client = await openClient(fake)
   try {
@@ -89,12 +93,12 @@ test("Astra 还没回时返回还在跑，之后用 okashi_wait 取回话", asyn
   }
 })
 
-test("Astra 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
+test("host 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 2000 })
   const client = await openClient(fake)
   process.env.OKASHI_HOME = fake.home
   try {
-    // 假装 Astra 还在干活（会话一直忙到 2 秒后），中途问 Miyu 一个小决策。
+    // 假装 host 还在干活（会话一直忙到 2 秒后），中途问 supervisor 一个小决策。
     const delegated = call(client, "okashi_delegate", {
       message: "小决策测试",
       directory: "E:/fake/project",
@@ -113,11 +117,11 @@ test("Astra 中途提问：转达提前带回问题，回答后继续等到回�
     }
     assert.ok(taskID, "应该有任务的 waitingSince")
 
-    const { askSupervisor } = await import("../dist/ask.js")
+    const { askSupervisor } = await import("../dist/core/ask.js")
     const asking = askSupervisor({ question: "要不要动 X？", task: taskID, waitSeconds: 10 })
 
     const out = await delegated
-    assert.match(out, /Astra 中途在问你/)
+    assert.match(out, /宿主 中途在问你/)
     assert.match(out, /要不要动 X？/)
     const qid = out.match(/q_[0-9a-f]{8}/)[0]
 

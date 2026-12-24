@@ -111,7 +111,10 @@ export async function startFakeOpenCode(options = {}) {
 
   const dir = await mkdtemp(join(tmpdir(), "okashi-test-"))
   const serviceFile = join(dir, "service.json")
-  await writeFile(serviceFile, JSON.stringify({ id: "test", version: "0.0.0", url: serviceURL, pid: process.pid, password: PASSWORD }))
+  await writeFile(
+    serviceFile,
+    JSON.stringify({ id: "test", version: "0.0.0", url: serviceURL, pid: process.pid, password: PASSWORD }),
+  )
 
   return {
     url: serviceURL,

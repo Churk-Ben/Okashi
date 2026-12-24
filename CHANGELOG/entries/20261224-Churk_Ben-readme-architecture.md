@@ -22,4 +22,4 @@
 
 ## 后续修正：角色称谓
 
-- 2026-12-24：按挼挼确认的语义改正中文称谓——supervisor 是督工（向人协调，绑 Miyu），host 是宿主（向代理协调，绑 Astra），两者绑定的槽位不变。同步改了 README.md 的角色说明、src/bridge.ts / src/supervisor-mcp.ts / src/host-mcp.ts 的提示文案、config.example.toml 的注释和 tests/config.test.js 里的示例 label。
+- 2026-12-24：按挼挼确认的语义改正中文称谓——supervisor 是门户（向人协调，绑 Miyu），host 是宿主（向代理协调，绑 Astra），两者绑定的槽位不变。同步改了 README.md 的角色说明、src/bridge.ts / src/supervisor-mcp.ts / src/host-mcp.ts 的提示文案、config.example.toml 的注释和 tests/config.test.js 里的示例 label。

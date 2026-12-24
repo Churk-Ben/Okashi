@@ -4,19 +4,19 @@
 
 version = 1
 
-# 督工智能体（supervisor）：负责转达和表态（现在绑定 Miyu）
+# 门户智能体（supervisor）：负责转达和表态
 [supervisor_agent]
-backend = "miyu"
-label = "Miyu"
+backend = "miyu"                # 后端标识沿用已有配置值
+label = "门户"
 session = "caller"              # 用正在等任务的父会话
 ask_wait_seconds = 60           # supervisor_ask 默认等待
 wait_seconds = 60               # supervisor_wait 默认等待
 max_wait_seconds = 300          # 工具参数 wait_seconds 的上限
 
-# 宿主智能体（host）：拆活、派活、验收（现在绑定 OpenCode 里的 Astra）
+# 宿主智能体（host）：拆活、派活、验收
 [host_agent]
 backend = "opencode"
-label = "Astra"
+label = "宿主"
 service_file = ""               # 空 = 沿用 OKASHI_OC_SERVICE 或 XDG 状态目录的 opencode/service.json
 session = "per_task"            # 每个 Okashi 任务新建并绑定一个 OpenCode 会话
 reply_wait_seconds = 20         # okashi_delegate 默认等待
@@ -27,10 +27,10 @@ max_wait_seconds = 300
 agent = ""                      # 空 = 跟随 OpenCode 默认
 model = ""                      # "provider/model" 或 "provider/model#variant"；空 = 跟随 OpenCode 配置
 
-# 劳务派遣（worker）：按宿主的指令干活（现在绑定 Codex CLI 里的 Sol）
+# 劳务派遣（worker）：按宿主的指令干活
 [worker_agent]
 backend = "codex"
-label = "Sol"
+label = "力工"
 session = "per_worker"          # 每个力工绑定一个 Codex thread
 dispatch_wait_seconds = 20      # worker_dispatch 默认等待
 wait_seconds = 60               # worker_wait 默认等待

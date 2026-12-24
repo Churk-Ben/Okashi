@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前只格式化本次暂存的文件，并把格式化结果重新加入暂存区。
+set -e
+
+files=$(git diff --cached --name-only --diff-filter=ACM)
+[ -n "$files" ] || exit 0
+
+printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 pnpm exec prettier --write --ignore-unknown --
+printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 git add --
