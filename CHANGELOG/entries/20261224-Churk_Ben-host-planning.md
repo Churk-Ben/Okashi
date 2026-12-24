@@ -2,7 +2,7 @@
 
 | 日期 | 贡献者 | 关联 PR |
 | --- | --- | --- |
-| 2026-12-24 | Churk_Ben、Astra、Sol | 待补充 |
+| 2026-12-24 | Churk_Ben、Astra、Sol | [#17](https://github.com/Churk-Ben/Okashi/pull/17) |
 
 ## 变更
 
