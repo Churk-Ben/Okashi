@@ -1,4 +1,4 @@
-/** 给 supervisor（督工）用的 MCP 服务（stdio）：把话转给 host（宿主，OpenCode），再把回话收回来。 */
+/** 给 supervisor（门户）用的 MCP 服务（stdio）：把话转给 host（宿主，OpenCode），再把回话收回来。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"

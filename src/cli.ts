@@ -11,7 +11,7 @@ const program = new Command()
 
 program
   .command("supervisor-mcp")
-  .description("给 supervisor（督工）用的 MCP 服务（stdio）")
+  .description("给 supervisor（门户）用的 MCP 服务（stdio）")
   .action(async () => {
     await import("./supervisor-mcp.js")
   })

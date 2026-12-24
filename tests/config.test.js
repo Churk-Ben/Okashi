@@ -20,7 +20,7 @@ test("没有配置文件时用默认值，等于原本写死的行为", async ()
   try {
     const config = await loadConfig()
     assert.equal(config.version, 1)
-    assert.equal(config.supervisor_agent.label, "督工")
+    assert.equal(config.supervisor_agent.label, "门户")
     assert.equal(config.host_agent.reply_wait_seconds, 20)
     assert.equal(config.worker_agent.codex.sandbox_mode, "workspace-write")
     assert.equal(config.worker_agent.codex.approval_policy, "never")

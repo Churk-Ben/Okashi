@@ -4,10 +4,10 @@
 
 version = 1
 
-# 督工智能体（supervisor）：负责转达和表态
+# 门户智能体（supervisor）：负责转达和表态
 [supervisor_agent]
 backend = "miyu"                # 后端标识沿用已有配置值
-label = "督工"
+label = "门户"
 session = "caller"              # 用正在等任务的父会话
 ask_wait_seconds = 60           # supervisor_ask 默认等待
 wait_seconds = 60               # supervisor_wait 默认等待

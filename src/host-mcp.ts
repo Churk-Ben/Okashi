@@ -133,7 +133,7 @@ server.registerTool(
   {
     title: "问 supervisor",
     description:
-      "小决策直接问 supervisor（督工智能体）：把问题和判断需要的最小上下文写清楚，它会借派活的那次等待把答复带回来。" +
+      "小决策直接问 supervisor（门户智能体）：把问题和判断需要的最小上下文写清楚，它会借派活的那次等待把答复带回来。" +
       "supervisor 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
       "默认最多等 60 秒，没回就返回询问 id，再用 supervisor_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
     inputSchema: {

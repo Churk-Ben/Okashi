@@ -12,7 +12,7 @@ const label = (fallback: string) => z.string().min(1).max(40).default(fallback)
 const supervisorSchema = z
   .strictObject({
     backend: z.literal("miyu").default("miyu"),
-    label: label("督工"),
+    label: label("门户"),
     session: z.literal("caller").default("caller"),
     ask_wait_seconds: wait(60),
     wait_seconds: wait(60),

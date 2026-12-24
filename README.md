@@ -2,7 +2,7 @@
 
 Okashi 用少量胶水代码连接三个协作角色，让日常对话和开发现场能接着处理同一个任务：
 
-- **supervisor**（督工）：接收用户意见，整理目标、限制和授权范围后转给 host；代答 host 的小决策，必要时请用户确认。
+- **supervisor**（门户）：接收用户意见，整理目标、限制和授权范围后转给 host；代答 host 的小决策，必要时请用户确认。
 - **host**（宿主）：掌握任务全局，拆活、派活、核对结果并向 supervisor 汇报。
 - **worker**（劳务派遣）：按 host 指令调查、实现、验证或审查，并返回结果。
 
@@ -47,11 +47,11 @@ host 侧在 OpenCode 的 `opencode.jsonc` 里登记：
 
 配置默认从 `~/.okashi/config.toml` 读取，也可以用 `OKASHI_CONFIG` 指向别的文件；没有配置文件时使用内置默认值。字段写错、类型不对、遇到未知键或版本号不支持都会直接报错，不会静默回退。
 
-三个槽位的默认标签分别是「督工」「宿主」「力工」，都可以在配置里改成自己的称呼：
+三个槽位的默认标签分别是「门户」「宿主」「力工」，都可以在配置里改成自己的称呼：
 
 | 槽位 | 角色 | 主要字段 |
 | --- | --- | --- |
-| `supervisor_agent` | 督工 | `backend`、`label`、`session`、`ask_wait_seconds`、`wait_seconds`、`max_wait_seconds` |
+| `supervisor_agent` | 门户 | `backend`、`label`、`session`、`ask_wait_seconds`、`wait_seconds`、`max_wait_seconds` |
 | `host_agent` | 宿主 | 通用字段加 `service_file`、`reply_wait_seconds`、`[host_agent.opencode]` 的 `agent` / `model` |
 | `worker_agent` | 劳务派遣 | 通用字段加 `dispatch_wait_seconds`、`turn_timeout_seconds`、`[worker_agent.codex]` 的模型、沙箱和审批设置 |
 
