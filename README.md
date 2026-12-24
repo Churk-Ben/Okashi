@@ -107,7 +107,6 @@ tests/
   bridge.test.js       supervisor 侧 MCP 链路（假 OpenCode 服务）
   config.test.js       配置默认值、补全和报错
   helpers/             测试替身
-napcat/                随 Miyu 启动 NapCat 的扩展包
 config.example.toml    带注释的配置样例
 CHANGELOG/             变更与验收记录
 ```
