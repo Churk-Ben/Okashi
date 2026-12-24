@@ -95,7 +95,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     task = await loadTask(input.task)
     if (!task) throw new Error(`没有这个任务：${input.task}`)
   } else {
-    if (!input.directory) throw new Error("新任务需要 directory：host（督工智能体）在哪个项目目录里干活")
+    if (!input.directory) throw new Error("新任务需要 directory：host（宿主智能体）在哪个项目目录里干活")
     const sessionID = await oc.createSession(input.directory, input.title)
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)

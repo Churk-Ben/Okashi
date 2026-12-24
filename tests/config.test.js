@@ -40,7 +40,7 @@ sandbox_mode = "read-only"
 model = "gpt-5-codex"
 
 [host_agent]
-label = "督工"
+label = "宿主"
 reply_wait_seconds = 35
 `)
   try {
@@ -48,7 +48,7 @@ reply_wait_seconds = 35
     assert.equal(config.worker_agent.codex.sandbox_mode, "read-only")
     assert.equal(config.worker_agent.codex.model, "gpt-5-codex")
     assert.equal(config.worker_agent.codex.approval_policy, "never")
-    assert.equal(config.host_agent.label, "督工")
+    assert.equal(config.host_agent.label, "宿主")
     assert.equal(config.host_agent.reply_wait_seconds, 35)
     assert.equal(config.host_agent.wait_seconds, 60)
     assert.deepEqual(config.host_agent.opencode, { agent: "", model: "" })
