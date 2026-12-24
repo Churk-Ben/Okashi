@@ -2,7 +2,7 @@
 
 | 日期 | 贡献者 | 关联 PR |
 | --- | --- | --- |
-| 2026-12-24 | Churk_Ben、Astra、Sol | 待补 |
+| 2026-12-24 | Churk_Ben、Astra、Sol | [#12](https://github.com/Churk-Ben/Okashi/pull/12) |
 
 ## 变更
 
@@ -22,4 +22,4 @@
 - Windows、Node.js 24.16.0、pnpm 12.15.0：`pnpm typecheck`（1.75 秒）、`pnpm build`（1.81 秒）、`pnpm test`（6.41 秒，10/10）通过。使用模拟 Miyu、OpenCode 和力工，无真实模型调用。
 - 合并重复的转达等待用例，改用两端 MCP 验证旧参数、旧配置、显式等待和中途提问。补充通知失败的链路，验证询问和答复仍可取回，并区分转达失败的任务状态。
 - `npm pack` 后在空目录 `npm install` 本地包并启动两个 MCP 服务：门户 5 个、宿主 7 个工具。两个旧配置和旧调用参数均设为 30 秒，模拟宿主尚未回复时转达和提问分别在 36、12 毫秒返回。显式等待、答复和汇报通过，力工派活和等待仍提供原参数。
-- README 链接、配置片段和样例提示词与默认值的一致性已检查。变更文件的 Prettier 检查、`git diff --check` 通过。
+- README 链接和配置片段已核对，样例提示词与默认值一致。`git diff --check` 通过。Windows 工作区的 `package.json` 和 `tests/helpers/fake-miyu.js` 因 CRLF 被 Prettier 提示；核对两文件与 `nightly` 仅差行尾，在按仓库 LF 检出的干净副本中 `pnpm format:check` 通过。
