@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { loadConfig } from "../dist/core/config.js"
+import { composePrompt, loadConfig } from "../dist/core/config.js"
 
 async function configFile(text) {
   const dir = await mkdtemp(join(tmpdir(), "okashi-config-"))
@@ -26,6 +26,13 @@ test("没有配置文件时用默认值，等于原本写死的行为", async ()
     assert.equal(config.worker_agent.codex.approval_policy, "never")
     assert.equal(config.worker_agent.codex.skip_git_repo_check, true)
     assert.equal(config.worker_agent.turn_timeout_seconds, 0)
+    assert.match(config.host_agent.initial_prompt, /宿主（host）/)
+    assert.match(config.host_agent.initial_prompt, /门户|supervisor/)
+    assert.match(config.host_agent.initial_prompt, /力工|worker/)
+    assert.match(config.worker_agent.initial_prompt, /力工（worker/)
+    assert.match(config.worker_agent.initial_prompt, /宿主|host/)
+    assert.equal(composePrompt("", "原话"), "原话")
+    assert.equal(composePrompt(" 提示 ", "原话"), "提示\n\n原话")
   } finally {
     delete process.env.OKASHI_HOME
   }
@@ -42,6 +49,10 @@ model = "gpt-5-codex"
 [host_agent]
 label = "宿主"
 reply_wait_seconds = 35
+initial_prompt = "自定义宿主提示"
+
+[worker_agent]
+initial_prompt = ""
 `)
   try {
     const config = await loadConfig()
@@ -51,6 +62,8 @@ reply_wait_seconds = 35
     assert.equal(config.host_agent.label, "宿主")
     assert.equal(config.host_agent.reply_wait_seconds, 35)
     assert.equal(config.host_agent.wait_seconds, 60)
+    assert.equal(config.host_agent.initial_prompt, "自定义宿主提示")
+    assert.equal(config.worker_agent.initial_prompt, "")
     assert.deepEqual(config.host_agent.opencode, { agent: "", model: "" })
   } finally {
     delete process.env.OKASHI_CONFIG

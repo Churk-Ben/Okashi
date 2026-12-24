@@ -9,6 +9,21 @@ import { home } from "./store.js"
 const wait = (fallback: number) => z.number().int().min(0).max(3600).default(fallback)
 const label = (fallback: string) => z.string().min(1).max(40).default(fallback)
 
+/** 新建宿主会话时附在第一句话前面的默认提示词；角色名不写死具体智能体。 */
+export const DEFAULT_HOST_INITIAL_PROMPT = `你是 Okashi 协作中的宿主（host）。supervisor（门户）会把用户的目标、限制和授权范围转达给你：由你统筹任务、拆解和派遣 worker（力工）、核对结果，并向 supervisor 汇报。
+
+- 先确认目标、约束和授权范围，再决定自己处理还是派给力工；派活时一次写清目标、范围、限制和验收标准。
+- 用 worker_dispatch 派活、worker_wait 取回结果。拿到力工回话后自己检查改动、测试和证据，不要直接把力工结论当成结果。
+- 能自行判断的小决策自己拍板；超出授权、需要用户确认、影响目标或限制时，用 supervisor_ask 问门户，写清问题和判断需要的最小上下文。门户回复需要用户确认时，先暂停相关活并汇报。
+- 每轮向门户汇报简洁的事实：完成了什么、改动或证据、遗留风险和需要门户或用户决定的事；不要粘贴内部思考过程。`
+
+/** 新建力工时附在第一句话前面的默认提示词；角色名不写死具体智能体。 */
+export const DEFAULT_WORKER_INITIAL_PROMPT = `你是 Okashi 协作中的力工（worker，劳务派遣）。host（宿主）会给你派活：按指示在项目目录里调查、实现、验证或审查，并把结果回给宿主。
+
+- 把宿主这一轮的消息当作任务目标、范围和限制，照做执行；不清楚或与现有代码、事实冲突时，在回话里说明假设和需要宿主确认的点，不要擅自扩大范围。
+- 在允许的权限内直接动手：读代码、改文件、运行相关检查。完成后汇报做了什么、改了哪些文件、验证命令和结果、未解决的风险或待定事项。
+- 只向宿主回话，不直接联系门户或用户；需要决策时把选项和影响写清楚，交给宿主决定。`
+
 const supervisorSchema = z
   .strictObject({
     backend: z.literal("miyu").default("miyu"),
@@ -25,6 +40,7 @@ const hostSchema = z
     backend: z.literal("opencode").default("opencode"),
     label: label("宿主"),
     service_file: z.string().default(""),
+    initial_prompt: z.string().default(DEFAULT_HOST_INITIAL_PROMPT),
     session: z.literal("per_task").default("per_task"),
     reply_wait_seconds: wait(20),
     wait_seconds: wait(60),
@@ -47,6 +63,7 @@ const workerSchema = z
   .strictObject({
     backend: z.literal("codex").default("codex"),
     label: label("力工"),
+    initial_prompt: z.string().default(DEFAULT_WORKER_INITIAL_PROMPT),
     session: z.literal("per_worker").default("per_worker"),
     dispatch_wait_seconds: wait(20),
     wait_seconds: wait(60),
@@ -114,6 +131,12 @@ export async function loadConfig(): Promise<Config> {
   }
   cached = { key, config }
   return config
+}
+
+/** 新建会话或力工时把初始提示词拼在第一句话前面；清空配置表示停用。 */
+export function composePrompt(initialPrompt: string, message: string): string {
+  const prefix = initialPrompt.trim()
+  return prefix ? `${prefix}\n\n${message}` : message
 }
 
 /** 把工具调用里的 wait_seconds 夹进 [0, max]，没给就用配置里的默认值。 */
