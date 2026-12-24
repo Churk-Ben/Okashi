@@ -11,8 +11,6 @@ export interface AskInput {
   opencodeSession?: string
   /** 直接指定任务；不填就按 OpenCode 会话找。 */
   task?: string
-  /** 这次最多同步等多少秒；默认 0 不阻塞，显式传正数才等（默认值看 supervisor_agent.ask_wait_seconds）。 */
-  waitSeconds?: number
 }
 
 export interface AskResult {
@@ -25,15 +23,17 @@ export interface AskResult {
 
 export interface AnswerResult {
   question: Question
-  /** 是否往 host 会话投了答复 trigger；host 正在同步等时由它自己取回，不重复投。 */
+  /** 是否成功往 host 会话投了答复 trigger。 */
   triggered: boolean
   triggerError?: string
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function poll(questionID: string, timeoutMs: number): Promise<AskResult> {
-  const deadline = Date.now() + timeoutMs
+/** 等某个询问的答复，超时后仍可凭询问 ID 取回。 */
+export async function waitAnswer(questionID: string, waitSeconds?: number): Promise<AskResult> {
+  const supervisor = (await loadConfig()).supervisor_agent
+  const deadline = Date.now() + clampWait(waitSeconds, supervisor.wait_seconds, supervisor.max_wait_seconds) * 1000
   for (;;) {
     const question = await loadQuestion(questionID)
     if (!question) throw new Error(`没有这个询问：${questionID}`)
@@ -58,7 +58,7 @@ export async function askSupervisor(input: AskInput): Promise<AskResult> {
   await saveQuestion(question)
 
   let triggerError: string | undefined
-  // 门户正在 okashi_delegate / okashi_wait 里同步等时，等待那边会直接带回询问；否则直接投 trigger 唤醒。
+  // 门户正在 okashi_wait 里等时，由等待方直接带回询问，避免重复唤醒。
   if (task.waitingSince === undefined) {
     try {
       await triggerSupervisor(task, formatQuestionTrigger(task, question))
@@ -67,31 +67,10 @@ export async function askSupervisor(input: AskInput): Promise<AskResult> {
     }
   }
 
-  const supervisor = (await loadConfig()).supervisor_agent
-  const waitMs = clampWait(input.waitSeconds, supervisor.ask_wait_seconds, supervisor.max_wait_seconds) * 1000
-  if (waitMs <= 0) return { question, waiting: true, triggerError }
-
-  question.waitingUntil = Date.now() + waitMs
-  await saveQuestion(question)
-  try {
-    const result = await poll(question.id, waitMs)
-    return { ...result, triggerError }
-  } finally {
-    const latest = await loadQuestion(question.id)
-    if (latest) {
-      latest.waitingUntil = undefined
-      await saveQuestion(latest)
-    }
-  }
+  return { question, waiting: true, triggerError }
 }
 
-/** 继续等某个询问的答复。 */
-export async function waitAnswer(questionID: string, waitSeconds?: number): Promise<AskResult> {
-  const supervisor = (await loadConfig()).supervisor_agent
-  return poll(questionID, clampWait(waitSeconds, supervisor.wait_seconds, supervisor.max_wait_seconds) * 1000)
-}
-
-/** 写回答复；如果 host 不在同步等，就往它的 OpenCode 会话投一条 trigger。 */
+/** 先保存答复，再往 host 的 OpenCode 会话投一条 trigger。 */
 export async function answerQuestion(questionID: string, answer: string): Promise<AnswerResult> {
   const text = answer.trim()
   if (!text) throw new Error("answer 不能是空的")
@@ -103,9 +82,6 @@ export async function answerQuestion(questionID: string, answer: string): Promis
 
   const task = await loadTask(question.taskID)
   if (!task) return { question, triggered: false, triggerError: `找不到询问所属的任务：${question.taskID}` }
-  if (question.waitingUntil !== undefined && question.waitingUntil > Date.now()) {
-    return { question, triggered: false }
-  }
   try {
     await triggerHost(task, formatAnswerTrigger(task, question, text))
     return { question, triggered: true }
