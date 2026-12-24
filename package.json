@@ -1,6 +1,6 @@
 {
   "name": "@churk_ben/okashi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "连接 Miyu、OpenCode 与 Codex CLI 的胶水层",
   "license": "LicenseRef-MITNC-1.0",
