@@ -1,6 +1,6 @@
 /** 转达与收话：supervisor 的话送进绑定的 OpenCode 会话，host 的回话写回任务记录；等的时候把 host 的提问带出来。 */
 
-import { clampWait, loadConfig } from "./config.js"
+import { clampWait, composePrompt, loadConfig } from "./config.js"
 import { OpenCode, latestReply } from "./opencode.js"
 import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
 
@@ -13,9 +13,9 @@ export interface DelegateInput {
   task?: string
   /** 新任务的标题；不填就从第一句话里截。 */
   title?: string
-  /** 发这条转达的 supervisor 父会话 ID；host 问小决策时回到这里。 */
+  /** 发这条转达的 supervisor 父会话 ID；host 汇报或提问时投回这里。 */
   supervisorSession?: string
-  /** 这次最多同步等多少秒；0 表示发完就返回。默认 20，最多 300。 */
+  /** 这次最多同步等多少秒；0 表示发完就返回（默认），显式传正数才同步等。最多 300。 */
   waitSeconds?: number
 }
 
@@ -44,17 +44,20 @@ async function waitingQuestion(taskID: string, since: number): Promise<Question 
   return questions.find((q) => q.taskID === taskID && q.status === "waiting" && q.createdAt >= since)
 }
 
-/** 等会话空闲并取回 since 之后最新的一条助手正文；中途 host 提问就先带问题回去。 */
+/** 等会话空闲并取回 since 之后最新的一条助手正文；中途 host 提问或发来汇报就先带回去。 */
 async function waitForReply(
   oc: OpenCode,
   task: Task,
   since: number,
   timeoutMs: number,
-): Promise<{ reply?: string; question?: Question }> {
+): Promise<{ reply?: string; question?: Question; recorded?: boolean }> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const question = await waitingQuestion(task.id, since)
     if (question) return { question }
+    const current = await loadTask(task.id)
+    const recorded = current?.turns.find((turn) => turn.role === "host" && turn.at >= since)
+    if (recorded) return { reply: recorded.text, recorded: true }
     const remaining = deadline - Date.now()
     try {
       // 长轮询拿短一点，隔一会儿就看一眼 host 是不是半路来问问题了。
@@ -91,6 +94,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   const oc = await OpenCode.connect()
   const host = (await loadConfig()).host_agent
   let task: Task | undefined
+  let firstPrompt = message
   if (input.task) {
     task = await loadTask(input.task)
     if (!task) throw new Error(`没有这个任务：${input.task}`)
@@ -99,20 +103,23 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     const sessionID = await oc.createSession(input.directory, input.title)
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)
+    // 初始提示词只在新会话的第一句话前面带一次，不记进任务轮次。
+    firstPrompt = composePrompt(host.initial_prompt, message)
   }
   if (input.supervisorSession !== undefined && task.supervisorSession !== input.supervisorSession) {
     task.supervisorSession = input.supervisorSession
     await saveTask(task)
   }
 
+  const waitMs = clampWait(input.waitSeconds, host.reply_wait_seconds, host.max_wait_seconds) * 1000
   const sentAt = Date.now()
   task.turns.push({ role: "supervisor", text: message, at: sentAt })
   task.status = "running"
-  task.waitingSince = sentAt
+  task.waitingSince = waitMs > 0 ? sentAt : undefined
   await saveTask(task)
 
   try {
-    await oc.prompt(task.sessionID, message)
+    await oc.prompt(task.sessionID, firstPrompt)
   } catch (error) {
     task.status = "failed"
     task.waitingSince = undefined
@@ -120,16 +127,19 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     throw error
   }
 
+  if (waitMs <= 0) return { task, stillRunning: true }
   try {
-    const { reply, question } = await waitForReply(
-      oc,
-      task,
-      sentAt,
-      clampWait(input.waitSeconds, host.reply_wait_seconds, host.max_wait_seconds) * 1000,
-    )
+    const { reply, question, recorded } = await waitForReply(oc, task, sentAt, waitMs)
     if (question) return { task, question, stillRunning: true }
-    if (reply) await recordReply(task, reply)
-    return { task, reply, stillRunning: reply === undefined }
+    if (reply !== undefined) {
+      if (recorded) {
+        task = (await loadTask(task.id)) ?? task
+      } else {
+        await recordReply(task, reply)
+      }
+      return { task, reply, stillRunning: false }
+    }
+    return { task, stillRunning: true }
   } finally {
     task.waitingSince = undefined
     await saveTask(task)
@@ -138,7 +148,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
 
 /** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */
 export async function waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult> {
-  const task = await loadTask(taskID)
+  let task = await loadTask(taskID)
   if (!task) throw new Error(`没有这个任务：${taskID}`)
   const since = lastSupervisorAt(task) ?? task.createdAt
 
@@ -150,15 +160,22 @@ export async function waitTask(taskID: string, waitSeconds?: number): Promise<De
   task.waitingSince = Date.now()
   await saveTask(task)
   try {
-    const { reply, question } = await waitForReply(
+    const { reply, question, recorded } = await waitForReply(
       oc,
       task,
       since,
       clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000,
     )
     if (question) return { task, question, stillRunning: true }
-    if (reply) await recordReply(task, reply)
-    return { task, reply, stillRunning: reply === undefined }
+    if (reply !== undefined) {
+      if (recorded) {
+        task = (await loadTask(task.id)) ?? task
+      } else {
+        await recordReply(task, reply)
+      }
+      return { task, reply, stillRunning: false }
+    }
+    return { task, stillRunning: true }
   } finally {
     task.waitingSince = undefined
     await saveTask(task)

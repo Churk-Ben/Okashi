@@ -1,11 +1,11 @@
-/** 给 supervisor（现在是 Miyu）用的 MCP 服务（stdio）：把话转给 host（现在是 OpenCode 里的 Astra），再把回话收回来。 */
+/** 给 supervisor（门户）用的 MCP 服务（stdio）：把话转给 host（宿主，OpenCode），再把回话收回来。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
-import { answerQuestion } from "./ask.js"
-import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./bridge.js"
-import { loadConfig } from "./config.js"
+import { answerQuestion } from "./core/ask.js"
+import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./core/bridge.js"
+import { loadConfig } from "./core/config.js"
 
 const VERSION = "0.1.0"
 
@@ -32,7 +32,10 @@ function render(result: DelegateResult, label: string): string {
     )
   }
   if (reply) return `${head}\n${label} 的回话：\n${reply}`
-  return `${head}\n已经把话转给 ${label}，还在跑。稍后用 okashi_wait 取回话。`
+  const wake = task.supervisorSession
+    ? `${label} 汇报或提问时会自动唤醒门户`
+    : `没记下 supervisor_session，${label} 汇报时没法自动唤醒门户`
+  return `${head}\n已经把话转给 ${label}，还在跑；不阻塞当前会话，${wake}。也可以用 okashi_wait 查看。`
 }
 
 server.registerTool(
@@ -40,10 +43,11 @@ server.registerTool(
   {
     title: "转给 host",
     description:
-      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，现在是 OpenCode 里的 Astra），并尽量带回它的回话。" +
+      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，运行在 OpenCode 里）。消息落盘后会直接往 host 会话投 trigger，" +
+      "不阻塞当前会话；host 汇报或提问时 Okashi 会自动往门户会话投 trigger 唤醒你。" +
       "新任务要给 directory（host 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
-      "默认最多等 20 秒，host 没回就返回「还在跑」，之后用 okashi_wait 继续等。" +
-      "调用时带上 supervisor_session（当前会话 ID），任务会记下 supervisor 父会话，host 需要问你小决策时才能投递回来。",
+      "默认不等（wait_seconds 默认 0）；显式传正数才同步等，也可以用 okashi_wait 查看。" +
+      "调用时带上 supervisor_session（当前会话 ID），任务会记下 supervisor 父会话，host 汇报和提问才能投递回来。",
     inputSchema: {
       message: z.string().describe("要转给 host 的话：原意、限制、授权范围，不要混进你自己的建议"),
       directory: z.string().optional().describe("新任务必填：host 会话所在的项目目录"),
@@ -52,8 +56,10 @@ server.registerTool(
       supervisor_session: z
         .string()
         .optional()
-        .describe("发这条转达的 supervisor 会话 ID（环境里的 <session id=\"…\">）；记进任务，host 问小决策时回到这个会话"),
-      wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 20，最多 300；0 表示发完就回"),
+        .describe(
+          '发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；记进任务，host 问小决策时回到这个会话',
+        ),
+      wait_seconds: z.number().optional().describe("这次最多同步等多少秒；默认 0 发完就回，最多 300"),
     },
   },
   async ({ message, directory, task, title, supervisor_session, wait_seconds }) => {
@@ -77,16 +83,26 @@ server.registerTool(
   "okashi_answer",
   {
     title: "回答 host 的提问",
-    description: "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 host。",
+    description:
+      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger；" +
+      "host 正同步等这个询问时由那边直接收到，不重复投。",
     inputSchema: {
-      question: z.string().describe("询问 id（okashi_delegate / okashi_wait 返回的 q_ 开头那个）"),
+      question: z.string().describe("询问 id（okashi_delegate / okashi_wait / 自动唤醒消息里返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),
     },
   },
   async ({ question, answer }) => {
     try {
-      const done = await answerQuestion(question, answer)
-      return text(`已把答复送给 host（询问 ${done.id}）。`)
+      const { question: done, triggered, triggerError } = await answerQuestion(question, answer)
+      const lines = [`已记下对询问 ${done.id} 的答复。`]
+      if (triggerError) {
+        lines.push(`但自动唤醒 host 没成功：${triggerError}。答复已落盘，host 可以用 supervisor_wait 取回。`)
+      } else if (triggered) {
+        lines.push("已自动唤醒 host 会话。")
+      } else {
+        lines.push("host 正在等这个询问，会直接收到答复。")
+      }
+      return text(lines.join("\n"))
     } catch (error) {
       return failure(error)
     }
@@ -97,7 +113,8 @@ server.registerTool(
   "okashi_wait",
   {
     title: "等 host 的回话",
-    description: "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）。之前已经收到的就直接返回。",
+    description:
+      "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）；平时不用它，host 汇报和提问会自动唤醒门户。之前已经收到的就直接返回。",
     inputSchema: {
       task: z.string().describe("任务 ID"),
       wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),

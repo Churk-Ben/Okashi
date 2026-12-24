@@ -1,7 +1,7 @@
-/** 力工：host 通过它把活派给 worker（现在是 Codex CLI 里的 Sol），再等回话。 */
+/** 力工：host 通过它把活派给 worker（Codex CLI），再等回话。 */
 
 import { Codex, type ThreadOptions } from "@openai/codex-sdk"
-import { clampWait, loadConfig, type Config } from "./config.js"
+import { clampWait, composePrompt, loadConfig, type Config } from "./config.js"
 import { listWorkers, loadWorker, newWorker, saveWorker, type Worker, type WorkerSettings } from "./store.js"
 
 export interface DispatchInput {
@@ -60,9 +60,7 @@ function startTurn(worker: Worker, prompt: string, settings: WorkerSettings, tim
   const promise = (async () => {
     try {
       const options = threadOptions(worker, settings)
-      const thread = worker.threadID
-        ? codex.resumeThread(worker.threadID, options)
-        : codex.startThread(options)
+      const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
       const turnOptions = timeoutSeconds > 0 ? { signal: AbortSignal.timeout(timeoutSeconds * 1000) } : {}
       const turn = await thread.run(prompt, turnOptions)
       if (thread.id) worker.threadID = thread.id
@@ -119,6 +117,8 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     worker = newWorker(input.directory, input.title || summarize(prompt))
     worker.settings = snapshotOf(config)
   }
+  // 初始提示词只在新线程的第一句话前面带一次，不记进力工轮次。
+  const firstPrompt = worker.threadID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
 
   const sentAt = Date.now()
   worker.turns.push({ role: "host", text: prompt, at: sentAt })
@@ -126,7 +126,7 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   worker.error = undefined
   await saveWorker(worker)
 
-  startTurn(worker, prompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
+  startTurn(worker, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
   return waitForWorker(
     worker.id,
     sentAt,

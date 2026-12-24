@@ -61,6 +61,7 @@ export async function startFakeOpenCode(options = {}) {
         waiters: [],
         done: true,
         lastPrompt: "",
+        prompts: [],
       })
       return send(200, { data: { id } })
     }
@@ -75,6 +76,7 @@ export async function startFakeOpenCode(options = {}) {
 
     if (req.method === "POST" && action === "prompt") {
       session.lastPrompt = body.text
+      session.prompts.push(body.text)
       session.done = false
       session.messages.push({
         id: `msg_u_${session.messages.length}`,
@@ -111,7 +113,10 @@ export async function startFakeOpenCode(options = {}) {
 
   const dir = await mkdtemp(join(tmpdir(), "okashi-test-"))
   const serviceFile = join(dir, "service.json")
-  await writeFile(serviceFile, JSON.stringify({ id: "test", version: "0.0.0", url: serviceURL, pid: process.pid, password: PASSWORD }))
+  await writeFile(
+    serviceFile,
+    JSON.stringify({ id: "test", version: "0.0.0", url: serviceURL, pid: process.pid, password: PASSWORD }),
+  )
 
   return {
     url: serviceURL,

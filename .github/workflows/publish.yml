@@ -1,16 +1,17 @@
-name: Publish
+name: Release
 
-# 推 v* 标签时由 GitHub Actions 用 OIDC 可信发布到 npm，不需要在仓库里放 token。
+# 推 v* 标签时校验版本与 CHANGELOG 发布说明，用 OIDC 可信发布到 npm，再用发布说明创建 GitHub Release。
+# 文件名保留 publish.yml，与 npm Trusted Publisher 登记的工作流文件名一致。
 on:
   push:
     tags:
       - "v*"
 
 jobs:
-  publish:
+  release:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v4
@@ -30,12 +31,30 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - name: 检查标签与包版本一致
-        run: |
-          node -e "const v = require('./package.json').version; const tag = process.env.GITHUB_REF_NAME; if (tag !== 'v' + v) { console.error('标签 ' + tag + ' 与版本 ' + v + ' 不一致'); process.exit(1) }"
-
       - run: pnpm build
+
+      - name: 检查版本与发布说明
+        run: node dist/cli.js check-release "$GITHUB_REF_NAME"
 
       - run: pnpm test
 
-      - run: npm publish --access public --provenance
+      - name: 发布到 npm
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "@churk_ben/okashi@${version}" version >/dev/null 2>&1; then
+            echo "@churk_ben/okashi@${version} 已发布，跳过 npm publish"
+          else
+            npm publish --access public --provenance
+          fi
+
+      - name: 用 CHANGELOG 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes="CHANGELOG/releases/${version}.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes" --verify-tag
+          fi
