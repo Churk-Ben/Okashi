@@ -23,6 +23,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test tests/*.test.js",
+    "check:release": "node scripts/check-release.mjs",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
