@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
 import { askMiyu, waitAnswer, type AskResult } from "./ask.js"
+import { loadConfig } from "./config.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./sol.js"
 
 const VERSION = "0.1.0"
@@ -20,12 +21,12 @@ function failure(error: unknown): ToolResult {
   return { content: [{ type: "text", text: `派活出错了：${(error as Error).message}` }], isError: true }
 }
 
-function render(result: DispatchResult): string {
+function render(result: DispatchResult, label: string): string {
   const { worker, reply } = result
   const thread = worker.threadID ? `，Codex thread ${worker.threadID}` : ""
   const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}${thread}，状态 ${worker.status}。`
-  if (reply !== undefined) return `${head}\nSol 的回话：\n${reply}`
-  return `${head}\n活已经派给 Sol，还在干。稍后用 sol_wait 取回话。`
+  if (reply !== undefined) return `${head}\n${label} 的回话：\n${reply}`
+  return `${head}\n活已经派给 ${label}，还在干。稍后用 sol_wait 取回话。`
 }
 
 server.registerTool(
@@ -46,7 +47,7 @@ server.registerTool(
   },
   async ({ prompt, directory, worker, title, wait_seconds }) => {
     try {
-      return text(render(await dispatch({ prompt, directory, worker, title, waitSeconds: wait_seconds })))
+      return text(render(await dispatch({ prompt, directory, worker, title, waitSeconds: wait_seconds }), (await loadConfig()).worker_agent.label))
     } catch (error) {
       return failure(error)
     }
@@ -65,7 +66,7 @@ server.registerTool(
   },
   async ({ worker, wait_seconds }) => {
     try {
-      return text(render(await waitWorker(worker, wait_seconds)))
+      return text(render(await waitWorker(worker, wait_seconds), (await loadConfig()).worker_agent.label))
     } catch (error) {
       return failure(error)
     }
@@ -133,10 +134,10 @@ server.registerTool(
     description:
       "小决策直接问 Miyu（个人助手）：把问题和判断需要的最小上下文写清楚，Miyu 会把答复投回派活的 Miyu 父会话并返回回话。" +
       "Miyu 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
-      "默认最多等 30 秒，没回就返回询问 id，再用 miyu_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
+      "默认最多等 60 秒，没回就返回询问 id，再用 miyu_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
     inputSchema: {
       question: z.string().describe("要问 Miyu 的具体问题，带上判断需要的最小上下文"),
-      wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 30，最多 300"),
+      wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认看 supervisor_agent.ask_wait_seconds"),
       task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
     },
   },

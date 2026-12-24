@@ -32,6 +32,14 @@ export interface Task {
   turns: Turn[]
 }
 
+/** 力工创建时快照下来的权限设置；之后续接沿用，不随配置改动意外变化。 */
+export interface WorkerSettings {
+  model: string
+  sandboxMode: "read-only" | "workspace-write" | "danger-full-access"
+  approvalPolicy: "untrusted" | "on-failure" | "on-request" | "never"
+  skipGitRepoCheck: boolean
+}
+
 /** 一个力工就是一段 Codex 会话（thread），归 Astra 管。 */
 export interface Worker {
   id: string
@@ -40,6 +48,8 @@ export interface Worker {
   directory: string
   /** Codex thread ID；第一轮跑完后才有。 */
   threadID?: string
+  /** 创建时的权限快照；旧记录没有就按当前配置。 */
+  settings?: WorkerSettings
   status: WorkerStatus
   /** 失败时给 Astra 看的原因。 */
   error?: string

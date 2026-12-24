@@ -1,0 +1,90 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { loadConfig } from "../dist/config.js"
+
+async function configFile(text) {
+  const dir = await mkdtemp(join(tmpdir(), "okashi-config-"))
+  const path = join(dir, "config.toml")
+  await writeFile(path, text)
+  process.env.OKASHI_CONFIG = path
+  return path
+}
+
+test("没有配置文件时用默认值，等于原本写死的行为", async () => {
+  delete process.env.OKASHI_CONFIG
+  const home = await mkdtemp(join(tmpdir(), "okashi-home-"))
+  process.env.OKASHI_HOME = home
+  try {
+    const config = await loadConfig()
+    assert.equal(config.version, 1)
+    assert.equal(config.supervisor_agent.label, "Miyu")
+    assert.equal(config.host_agent.reply_wait_seconds, 20)
+    assert.equal(config.worker_agent.codex.sandbox_mode, "workspace-write")
+    assert.equal(config.worker_agent.codex.approval_policy, "never")
+    assert.equal(config.worker_agent.codex.skip_git_repo_check, true)
+    assert.equal(config.worker_agent.turn_timeout_seconds, 0)
+  } finally {
+    delete process.env.OKASHI_HOME
+  }
+})
+
+test("写一部分字段时其余补默认值", async () => {
+  await configFile(`
+version = 1
+
+[worker_agent.codex]
+sandbox_mode = "read-only"
+model = "gpt-5-codex"
+
+[host_agent]
+label = "督工"
+reply_wait_seconds = 35
+`)
+  try {
+    const config = await loadConfig()
+    assert.equal(config.worker_agent.codex.sandbox_mode, "read-only")
+    assert.equal(config.worker_agent.codex.model, "gpt-5-codex")
+    assert.equal(config.worker_agent.codex.approval_policy, "never")
+    assert.equal(config.host_agent.label, "督工")
+    assert.equal(config.host_agent.reply_wait_seconds, 35)
+    assert.equal(config.host_agent.wait_seconds, 60)
+    assert.deepEqual(config.host_agent.opencode, { agent: "", model: "" })
+  } finally {
+    delete process.env.OKASHI_CONFIG
+  }
+})
+
+test("不认识的键和写错的类型直接报错", async () => {
+  await configFile(`
+[worker_agent.codex]
+sandbox_mode = "yolo"
+`)
+  try {
+    await assert.rejects(loadConfig(), /Okashi 配置有问题.*sandbox_mode/)
+  } finally {
+    delete process.env.OKASHI_CONFIG
+  }
+
+  await configFile(`
+[host_agent]
+reply_wait_seconds = "soon"
+`)
+  try {
+    await assert.rejects(loadConfig(), /Okashi 配置有问题.*reply_wait_seconds/)
+  } finally {
+    delete process.env.OKASHI_CONFIG
+  }
+
+  await configFile(`
+[host_agent]
+typo_field = 1
+`)
+  try {
+    await assert.rejects(loadConfig(), /Okashi 配置有问题/)
+  } finally {
+    delete process.env.OKASHI_CONFIG
+  }
+})
