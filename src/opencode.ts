@@ -3,6 +3,7 @@
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { loadConfig, parseModelRef } from "./config.js"
 
 export interface ServiceInfo {
   url: string
@@ -22,14 +23,14 @@ export interface OpenCodeMessage {
   text?: string
 }
 
-/** OpenCode 后台服务的注册文件：默认按 XDG 状态目录找，可用 OKASHI_OC_SERVICE 指到别处。 */
-export function serviceFile(): string {
+/** OpenCode 后台服务的注册文件：OKASHI_OC_SERVICE → 配置里的 host_agent.service_file → XDG 状态目录。 */
+export function serviceFile(configured = ""): string {
   const state = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
-  return process.env.OKASHI_OC_SERVICE || join(state, "opencode", "service.json")
+  return process.env.OKASHI_OC_SERVICE || configured || join(state, "opencode", "service.json")
 }
 
-export async function findService(): Promise<ServiceInfo> {
-  const file = serviceFile()
+export async function findService(configured = ""): Promise<ServiceInfo> {
+  const file = serviceFile(configured)
   let raw: string
   try {
     raw = await readFile(file, "utf8")
@@ -67,10 +68,17 @@ export function latestReply(messages: OpenCodeMessage[], since: number): string 
 }
 
 export class OpenCode {
-  constructor(private readonly service: ServiceInfo) {}
+  constructor(
+    private readonly service: ServiceInfo,
+    private readonly hostOptions: { agent?: string; model?: { providerID: string; id: string; variant?: string } } = {},
+  ) {}
 
   static async connect(): Promise<OpenCode> {
-    return new OpenCode(await findService())
+    const { host_agent: host } = await loadConfig()
+    return new OpenCode(await findService(host.service_file), {
+      agent: host.opencode.agent || undefined,
+      model: parseModelRef(host.opencode.model),
+    })
   }
 
   private headers(): Record<string, string> {
@@ -104,6 +112,8 @@ export class OpenCode {
   async createSession(directory: string, title?: string): Promise<string> {
     const body: Record<string, unknown> = { location: { directory } }
     if (title) body.title = title
+    if (this.hostOptions.agent) body.agent = this.hostOptions.agent
+    if (this.hostOptions.model) body.model = this.hostOptions.model
     const data = (await (await this.call("POST", "/api/session", body)).json()) as { data: { id: string } }
     return data.data.id
   }

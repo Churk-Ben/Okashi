@@ -1,5 +1,6 @@
 /** Astra 问 Miyu 小决策：问题记成询问，正在等这个任务的 Miyu 转达会提前把它带回去；Miyu 答完写回询问记录。 */
 
+import { clampWait, loadConfig } from "./config.js"
 import { listTasks, loadQuestion, loadTask, newQuestion, saveQuestion, type Question, type Task } from "./store.js"
 
 export interface AskInput {
@@ -9,7 +10,7 @@ export interface AskInput {
   opencodeSession?: string
   /** 直接指定任务；不填就按 OpenCode 会话找。 */
   task?: string
-  /** 这次最多同步等多少秒，默认 60，最多 300。 */
+  /** 这次最多同步等多少秒，默认看 supervisor_agent.ask_wait_seconds。 */
   waitSeconds?: number
 }
 
@@ -20,11 +21,6 @@ export interface AskResult {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function clampSeconds(value: number | undefined, fallback: number): number {
-  if (value === undefined || Number.isNaN(value)) return fallback
-  return Math.min(Math.max(value, 0), 300)
-}
 
 async function poll(questionID: string, timeoutMs: number): Promise<AskResult> {
   const deadline = Date.now() + timeoutMs
@@ -52,12 +48,14 @@ export async function askMiyu(input: AskInput): Promise<AskResult> {
 
   const question = newQuestion(task.id, task.miyuSession, text)
   await saveQuestion(question)
-  return poll(question.id, clampSeconds(input.waitSeconds, 60) * 1000)
+  const supervisor = (await loadConfig()).supervisor_agent
+  return poll(question.id, clampWait(input.waitSeconds, supervisor.ask_wait_seconds, supervisor.max_wait_seconds) * 1000)
 }
 
 /** 继续等某个询问的答复。 */
 export async function waitAnswer(questionID: string, waitSeconds?: number): Promise<AskResult> {
-  return poll(questionID, clampSeconds(waitSeconds, 60) * 1000)
+  const supervisor = (await loadConfig()).supervisor_agent
+  return poll(questionID, clampWait(waitSeconds, supervisor.wait_seconds, supervisor.max_wait_seconds) * 1000)
 }
 
 export function answerQuestion(questionID: string, answer: string): Promise<Question> {

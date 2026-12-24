@@ -1,0 +1,44 @@
+# Okashi 配置示例：复制到 ~/.okashi/config.toml（或用 OKASHI_CONFIG 指到别处）再按需修改。
+# 不放配置文件时，所有默认值就等同于下面写出的值。
+# 字段写错、类型不对、键不认识都会直接报错，不会回退到默认值继续跑。
+
+version = 1
+
+# 代理智能体：负责转达和表态（现在绑定 Miyu）
+[supervisor_agent]
+backend = "miyu"
+label = "Miyu"
+session = "caller"              # 用正在等任务的父会话
+ask_wait_seconds = 60           # miyu_ask 默认等待
+wait_seconds = 60               # miyu_wait 默认等待
+max_wait_seconds = 300          # 工具参数 wait_seconds 的上限
+
+# 督工智能体：拆活、派活、验收（现在绑定 OpenCode 里的 Astra）
+[host_agent]
+backend = "opencode"
+label = "Astra"
+service_file = ""               # 空 = 沿用 OKASHI_OC_SERVICE 或 XDG 状态目录的 opencode/service.json
+session = "per_task"            # 每个 Okashi 任务新建并绑定一个 OpenCode 会话
+reply_wait_seconds = 20         # okashi_delegate 默认等待
+wait_seconds = 60               # okashi_wait 默认等待
+max_wait_seconds = 300
+
+[host_agent.opencode]
+agent = ""                      # 空 = 跟随 OpenCode 默认
+model = ""                      # "provider/model" 或 "provider/model#variant"；空 = 跟随 OpenCode 配置
+
+# 劳务派遣：按督工的指令干活（现在绑定 Codex CLI 里的 Sol）
+[worker_agent]
+backend = "codex"
+label = "Sol"
+session = "per_worker"          # 每个力工绑定一个 Codex thread
+dispatch_wait_seconds = 20      # sol_dispatch 默认等待
+wait_seconds = 60               # sol_wait 默认等待
+max_wait_seconds = 300
+turn_timeout_seconds = 0        # 0 = 不限时；大于 0 时这一轮超时会取消
+
+[worker_agent.codex]
+model = ""                      # 空 = Codex 默认
+sandbox_mode = "workspace-write"  # read-only / workspace-write / danger-full-access
+approval_policy = "never"         # untrusted / on-failure / on-request / never
+skip_git_repo_check = true

@@ -1,5 +1,6 @@
 /** 转达与收话：Miyu 的话送进绑定的 OpenCode 会话，Astra 的回话写回任务记录；等的时候把 Astra 的提问带出来。 */
 
+import { clampWait, loadConfig } from "./config.js"
 import { OpenCode, latestReply } from "./opencode.js"
 import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
 
@@ -27,11 +28,6 @@ export interface DelegateResult {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function clampSeconds(value: number | undefined, fallback: number): number {
-  if (value === undefined || Number.isNaN(value)) return fallback
-  return Math.min(Math.max(value, 0), 300)
-}
 
 function summarize(text: string): string {
   const first = text.trim().split(/\r?\n/)[0] ?? ""
@@ -93,6 +89,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   if (!message) throw new Error("message 不能是空的")
 
   const oc = await OpenCode.connect()
+  const host = (await loadConfig()).host_agent
   let task: Task | undefined
   if (input.task) {
     task = await loadTask(input.task)
@@ -124,7 +121,12 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   }
 
   try {
-    const { reply, question } = await waitForReply(oc, task, sentAt, clampSeconds(input.waitSeconds, 20) * 1000)
+    const { reply, question } = await waitForReply(
+      oc,
+      task,
+      sentAt,
+      clampWait(input.waitSeconds, host.reply_wait_seconds, host.max_wait_seconds) * 1000,
+    )
     if (question) return { task, question, stillRunning: true }
     if (reply) await recordReply(task, reply)
     return { task, reply, stillRunning: reply === undefined }
@@ -144,10 +146,16 @@ export async function waitTask(taskID: string, waitSeconds?: number): Promise<De
   if (recorded) return { task, reply: recorded.text, stillRunning: false }
 
   const oc = await OpenCode.connect()
+  const host = (await loadConfig()).host_agent
   task.waitingSince = Date.now()
   await saveTask(task)
   try {
-    const { reply, question } = await waitForReply(oc, task, since, clampSeconds(waitSeconds, 60) * 1000)
+    const { reply, question } = await waitForReply(
+      oc,
+      task,
+      since,
+      clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000,
+    )
     if (question) return { task, question, stillRunning: true }
     if (reply) await recordReply(task, reply)
     return { task, reply, stillRunning: reply === undefined }

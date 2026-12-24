@@ -5,6 +5,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
 import { answerQuestion } from "./ask.js"
 import { delegate, recentTasks, viewTask, waitTask, type DelegateResult } from "./bridge.js"
+import { loadConfig } from "./config.js"
 
 const VERSION = "0.1.0"
 
@@ -20,18 +21,18 @@ function failure(error: unknown): ToolResult {
   return { content: [{ type: "text", text: `Okashi 出错了：${(error as Error).message}` }], isError: true }
 }
 
-function render(result: DelegateResult): string {
+function render(result: DelegateResult, label: string): string {
   const { task, reply, question } = result
   const head = `任务 ${task.id}《${task.title}》，OpenCode 会话 ${task.sessionID}，状态 ${task.status}。`
   if (question) {
     return (
       `${head}\n` +
-      `Astra 中途在问你（询问 ${question.id}）：\n${question.question}\n` +
-      `请直接用 okashi_answer 回答它（question: "${question.id}", answer: "你的答复"）；答完可以再用 okashi_wait 等 Astra 的结果。`
+      `${label} 中途在问你（询问 ${question.id}）：\n${question.question}\n` +
+      `请直接用 okashi_answer 回答它（question: "${question.id}", answer: "你的答复"）；答完可以再用 okashi_wait 等 ${label} 的结果。`
     )
   }
-  if (reply) return `${head}\nAstra 的回话：\n${reply}`
-  return `${head}\n已经把话转给 Astra，还在跑。稍后用 okashi_wait 取回话。`
+  if (reply) return `${head}\n${label} 的回话：\n${reply}`
+  return `${head}\n已经把话转给 ${label}，还在跑。稍后用 okashi_wait 取回话。`
 }
 
 server.registerTool(
@@ -65,7 +66,7 @@ server.registerTool(
         miyuSession: miyu_session,
         waitSeconds: wait_seconds,
       })
-      return text(render(result))
+      return text(render(result, (await loadConfig()).host_agent.label))
     } catch (error) {
       return failure(error)
     }
@@ -104,7 +105,7 @@ server.registerTool(
   },
   async ({ task, wait_seconds }) => {
     try {
-      return text(render(await waitTask(task, wait_seconds)))
+      return text(render(await waitTask(task, wait_seconds), (await loadConfig()).host_agent.label))
     } catch (error) {
       return failure(error)
     }
