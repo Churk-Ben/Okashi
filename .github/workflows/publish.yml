@@ -34,6 +34,6 @@ jobs:
         run: |
           node -e "const v = require('./package.json').version; const tag = process.env.GITHUB_REF_NAME; if (tag !== 'v' + v) { console.error('标签 ' + tag + ' 与版本 ' + v + ' 不一致'); process.exit(1) }"
 
-      - run: pnpm test
+      - run: pnpm build\n\n      - run: pnpm test
 
       - run: npm publish --access public --provenance
