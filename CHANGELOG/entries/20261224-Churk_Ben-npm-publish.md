@@ -25,4 +25,4 @@
 
 ## 许可证
 
-- 2026-12-24：按挼挼要求改用 MIT 非商业许可：新增 LICENSE（MIT 正文加「仅限非商业用途，商用需书面许可」一条），package.json 的 license 写成 `SEE LICENSE IN LICENSE`（MIT-NC 不是 SPDX 标准标识符）。
+- 2026-12-24：按挼挼要求改用 MITNC-1.0（MIT + NO CLAUDE License，https://github.com/the-shop/mitnc）：MIT 式许可但排除 Anthropic 及其关联方，并保留文本与数据挖掘权利。LICENSE 放 MITNC-1.0 全文，package.json 的 license 写 LicenseRef-MITNC-1.0。
