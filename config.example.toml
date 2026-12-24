@@ -9,8 +9,8 @@ version = 1
 backend = "miyu"
 label = "Miyu"
 session = "caller"              # 用正在等任务的父会话
-ask_wait_seconds = 60           # miyu_ask 默认等待
-wait_seconds = 60               # miyu_wait 默认等待
+ask_wait_seconds = 60           # supervisor_ask 默认等待
+wait_seconds = 60               # supervisor_wait 默认等待
 max_wait_seconds = 300          # 工具参数 wait_seconds 的上限
 
 # 督工智能体：拆活、派活、验收（现在绑定 OpenCode 里的 Astra）
@@ -32,8 +32,8 @@ model = ""                      # "provider/model" 或 "provider/model#variant"�
 backend = "codex"
 label = "Sol"
 session = "per_worker"          # 每个力工绑定一个 Codex thread
-dispatch_wait_seconds = 20      # sol_dispatch 默认等待
-wait_seconds = 60               # sol_wait 默认等待
+dispatch_wait_seconds = 20      # worker_dispatch 默认等待
+wait_seconds = 60               # worker_wait 默认等待
 max_wait_seconds = 300
 turn_timeout_seconds = 0        # 0 = 不限时；大于 0 时这一轮超时会取消
 

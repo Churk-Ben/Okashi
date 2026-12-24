@@ -1,4 +1,4 @@
-/** 转达与收话：Miyu 的话送进绑定的 OpenCode 会话，Astra 的回话写回任务记录；等的时候把 Astra 的提问带出来。 */
+/** 转达与收话：supervisor 的话送进绑定的 OpenCode 会话，host 的回话写回任务记录；等的时候把 host 的提问带出来。 */
 
 import { clampWait, loadConfig } from "./config.js"
 import { OpenCode, latestReply } from "./opencode.js"
@@ -13,8 +13,8 @@ export interface DelegateInput {
   task?: string
   /** 新任务的标题；不填就从第一句话里截。 */
   title?: string
-  /** 发这条转达的 Miyu 父会话 ID；Astra 问小决策时回到这里。 */
-  miyuSession?: string
+  /** 发这条转达的 supervisor 父会话 ID；host 问小决策时回到这里。 */
+  supervisorSession?: string
   /** 这次最多同步等多少秒；0 表示发完就返回。默认 20，最多 300。 */
   waitSeconds?: number
 }
@@ -22,7 +22,7 @@ export interface DelegateInput {
 export interface DelegateResult {
   task: Task
   reply?: string
-  /** Astra 中途问 Miyu 的小决策；带回去让 Miyu 用 okashi_answer 回答。 */
+  /** host 中途问 supervisor 的小决策；带回去让 supervisor 用 okashi_answer 回答。 */
   question?: Question
   stillRunning: boolean
 }
@@ -38,13 +38,13 @@ function isTimeout(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
 }
 
-/** 这个任务自 since 起有没有 Astra 留下的、还没回答的询问。 */
+/** 这个任务自 since 起有没有 host 留下的、还没回答的询问。 */
 async function waitingQuestion(taskID: string, since: number): Promise<Question | undefined> {
   const questions = await listQuestions()
   return questions.find((q) => q.taskID === taskID && q.status === "waiting" && q.createdAt >= since)
 }
 
-/** 等会话空闲并取回 since 之后最新的一条助手正文；中途 Astra 提问就先带问题回去。 */
+/** 等会话空闲并取回 since 之后最新的一条助手正文；中途 host 提问就先带问题回去。 */
 async function waitForReply(
   oc: OpenCode,
   task: Task,
@@ -72,14 +72,14 @@ async function waitForReply(
 }
 
 async function recordReply(task: Task, reply: string): Promise<void> {
-  task.turns.push({ role: "astra", text: reply, at: Date.now() })
+  task.turns.push({ role: "host", text: reply, at: Date.now() })
   task.status = "replied"
   await saveTask(task)
 }
 
-function lastMiyuAt(task: Task): number | undefined {
+function lastSupervisorAt(task: Task): number | undefined {
   for (let i = task.turns.length - 1; i >= 0; i--) {
-    if (task.turns[i].role === "miyu") return task.turns[i].at
+    if (task.turns[i].role === "supervisor") return task.turns[i].at
   }
   return undefined
 }
@@ -95,18 +95,18 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     task = await loadTask(input.task)
     if (!task) throw new Error(`没有这个任务：${input.task}`)
   } else {
-    if (!input.directory) throw new Error("新任务需要 directory：Astra 在哪个项目目录里干活")
+    if (!input.directory) throw new Error("新任务需要 directory：host（督工智能体）在哪个项目目录里干活")
     const sessionID = await oc.createSession(input.directory, input.title)
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)
   }
-  if (input.miyuSession !== undefined && task.miyuSession !== input.miyuSession) {
-    task.miyuSession = input.miyuSession
+  if (input.supervisorSession !== undefined && task.supervisorSession !== input.supervisorSession) {
+    task.supervisorSession = input.supervisorSession
     await saveTask(task)
   }
 
   const sentAt = Date.now()
-  task.turns.push({ role: "miyu", text: message, at: sentAt })
+  task.turns.push({ role: "supervisor", text: message, at: sentAt })
   task.status = "running"
   task.waitingSince = sentAt
   await saveTask(task)
@@ -136,13 +136,13 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   }
 }
 
-/** 继续等某个任务里 Astra 的回话；中途 Astra 提问也先带问题回去。 */
+/** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */
 export async function waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult> {
   const task = await loadTask(taskID)
   if (!task) throw new Error(`没有这个任务：${taskID}`)
-  const since = lastMiyuAt(task) ?? task.createdAt
+  const since = lastSupervisorAt(task) ?? task.createdAt
 
-  const recorded = task.turns.find((turn) => turn.role === "astra" && turn.at >= since)
+  const recorded = task.turns.find((turn) => turn.role === "host" && turn.at >= since)
   if (recorded) return { task, reply: recorded.text, stillRunning: false }
 
   const oc = await OpenCode.connect()
@@ -168,16 +168,16 @@ export async function waitTask(taskID: string, waitSeconds?: number): Promise<De
 export interface TaskView {
   task: Task
   lastReply?: string
-  lastMiyu?: string
+  lastSupervisor?: string
 }
 
 /** 读一个任务（以及它最后两句话），给 okashi_status 用。 */
 export async function viewTask(taskID: string): Promise<TaskView> {
   const task = await loadTask(taskID)
   if (!task) throw new Error(`没有这个任务：${taskID}`)
-  const astra = [...task.turns].reverse().find((turn) => turn.role === "astra")
-  const miyu = [...task.turns].reverse().find((turn) => turn.role === "miyu")
-  return { task, lastReply: astra?.text, lastMiyu: miyu?.text }
+  const host = [...task.turns].reverse().find((turn) => turn.role === "host")
+  const supervisor = [...task.turns].reverse().find((turn) => turn.role === "supervisor")
+  return { task, lastReply: host?.text, lastSupervisor: supervisor?.text }
 }
 
 export async function recentTasks(limit = 10): Promise<Task[]> {

@@ -1,4 +1,4 @@
-/** Astra 问 Miyu 小决策：问题记成询问，正在等这个任务的 Miyu 转达会提前把它带回去；Miyu 答完写回询问记录。 */
+/** host 问 supervisor 小决策：问题记成询问，正在等这个任务的 supervisor 转达会提前把它带回去；supervisor 答完写回询问记录。 */
 
 import { clampWait, loadConfig } from "./config.js"
 import { listTasks, loadQuestion, loadTask, newQuestion, saveQuestion, type Question, type Task } from "./store.js"
@@ -6,7 +6,7 @@ import { listTasks, loadQuestion, loadTask, newQuestion, saveQuestion, type Ques
 export interface AskInput {
   /** 要问 Miyu 的具体问题，带上判断需要的最小上下文。 */
   question: string
-  /** Astra 所在的 OpenCode 会话 ID；MCP 调用时会自动带上，用来找任务。 */
+  /** host 所在的 OpenCode 会话 ID；MCP 调用时会自动带上，用来找任务。 */
   opencodeSession?: string
   /** 直接指定任务；不填就按 OpenCode 会话找。 */
   task?: string
@@ -28,25 +28,29 @@ async function poll(questionID: string, timeoutMs: number): Promise<AskResult> {
     const question = await loadQuestion(questionID)
     if (!question) throw new Error(`没有这个询问：${questionID}`)
     if (question.status === "answered") return { question, answer: question.answer ?? "", waiting: false }
-    if (question.status === "failed") throw new Error(`Miyu 没回上来：${question.error ?? "未知原因"}`)
+    if (question.status === "failed") throw new Error(`supervisor 没回上来：${question.error ?? "未知原因"}`)
     if (Date.now() >= deadline) return { question, waiting: true }
     await sleep(200)
   }
 }
 
-export async function askMiyu(input: AskInput): Promise<AskResult> {
+export async function askSupervisor(input: AskInput): Promise<AskResult> {
   const text = input.question.trim()
   if (!text) throw new Error("question 不能是空的")
 
   let task: Task | undefined
   if (input.task) task = await loadTask(input.task)
   else if (input.opencodeSession) task = (await listTasks()).find((item) => item.sessionID === input.opencodeSession)
-  if (!task) throw new Error("找不到对应的 Okashi 任务：确认这是 Miyu 通过 okashi_delegate 转来的活，或者直接给 task")
-  if (!task.miyuSession) throw new Error("这个任务没记下 Miyu 父会话：请 Miyu 调 okashi_delegate 时带上 miyu_session")
+  if (!task)
+    throw new Error("找不到对应的 Okashi 任务：确认这是 supervisor 通过 okashi_delegate 转来的活，或者直接给 task")
+  if (!task.supervisorSession)
+    throw new Error("这个任务没记下 supervisor 父会话：请 supervisor 调 okashi_delegate 时带上 supervisor_session")
   if (task.waitingSince === undefined)
-    throw new Error("Miyu 现在没在等这个任务的转达（不在 okashi_delegate / okashi_wait 的等待里），没法直接问；把问题写进你的汇报，或者等 Miyu 再来问时再说")
+    throw new Error(
+      "supervisor 现在没在等这个任务的转达（不在 okashi_delegate / okashi_wait 的等待里），没法直接问；把问题写进你的汇报，或者等 supervisor 再来问时再说",
+    )
 
-  const question = newQuestion(task.id, task.miyuSession, text)
+  const question = newQuestion(task.id, task.supervisorSession, text)
   await saveQuestion(question)
   const supervisor = (await loadConfig()).supervisor_agent
   return poll(question.id, clampWait(input.waitSeconds, supervisor.ask_wait_seconds, supervisor.max_wait_seconds) * 1000)
