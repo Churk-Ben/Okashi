@@ -11,6 +11,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
+    "@openai/codex": "0.179.0",
+    "@openai/codex-sdk": "0.179.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
