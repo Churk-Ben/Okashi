@@ -15,6 +15,32 @@ Okashi 用少量胶水代码连接个人助手 Miyu、OpenCode 和 Codex CLI，�
 
 Okashi 只补连接：模型、权限和会话仍由 Miyu、OpenCode、Codex CLI 各自管理，不另起常驻服务或通用调度框架。
 
+## 用 npx 跑 MCP 服务
+
+包已经发到 npm（名字 `okashi`），MCP 客户端可以直接用 npx 拉起，不用本地克隆和构建：
+
+```bash
+npx -y okashi supervisor-mcp   # 给 supervisor（现在是 Miyu）用的 MCP 服务
+npx -y okashi host-mcp         # 给 host（现在是 OpenCode）用的 MCP 服务
+```
+
+在 Miyu 的 `~/.miyu/etc/config.toml` 里：
+
+```toml
+[mcp.okashi]
+command = ["npx", "-y", "okashi", "supervisor-mcp"]
+venues = ["local", "private"]
+clicall = false
+```
+
+在 OpenCode 的 `opencode.jsonc` 里：
+
+```jsonc
+"mcp": { "servers": { "okashi": { "type": "local", "command": ["npx", "-y", "okashi", "host-mcp"] } } }
+```
+
+配置和记录仍然放在 `~/.okashi`（`OKASHI_HOME` 可改），不随包走。
+
 ## 角色与配置
 
 配置默认从 `~/.okashi/config.toml` 读取，也可以用 `OKASHI_CONFIG` 指向别的文件；没有配置文件时使用内置默认值。字段写错、类型不对、遇到未知键或版本号不支持都会直接报错，不会静默回退。
