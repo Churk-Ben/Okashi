@@ -129,11 +129,9 @@ server.registerTool(
 function renderAsk(result: AskResult, supervisorLabel: string): string {
   const { question, answer, triggerError } = result
   if (answer !== undefined) return `询问 ${question.id} 已答复：\n${answer}`
-  const lines = [
-    `询问 ${question.id} 已投给 ${supervisorLabel}（父会话 ${question.supervisorSession}），不阻塞当前会话；门户答复后会自动唤醒你，也可以稍后用 supervisor_wait 继续等。`,
-  ]
-  if (triggerError) lines.push(`但自动唤醒门户没成功：${triggerError}。问题已落盘，门户之后可用 okashi_wait 取到。`)
-  return lines.join("\n")
+  if (triggerError)
+    return `询问 ${question.id} 已落盘，但自动唤醒门户失败：${triggerError}。门户可用 okashi_wait 取到问题，你可以用 supervisor_wait 等答复。`
+  return `询问 ${question.id} 待 ${supervisorLabel}（父会话 ${question.supervisorSession}）答复。答复后会自动唤醒你，也可以用 supervisor_wait 等答复。`
 }
 
 function opencodeSessionOf(extra: unknown): string | undefined {
@@ -177,26 +175,21 @@ server.registerTool(
   {
     title: "问 supervisor",
     description:
-      "小决策直接问 supervisor（门户智能体）：把问题和判断需要的最小上下文写清楚。问题落盘后会直接往门户会话投 trigger，不阻塞你当前会话；" +
-      "门户答复后会自动唤醒你继续，你可以在汇报里说明等答复再继续。" +
+      "小决策直接问 supervisor（门户智能体）：把问题和判断需要的最小上下文写清楚。问题落盘并投递后立即返回询问 ID，不等答复。" +
+      "门户答复后会自动唤醒你继续。需要主动等待时，用询问 ID 调 supervisor_wait。" +
       "supervisor 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
-      "默认不等待（wait_seconds 默认 0）；显式传正数才同步等，没回就用 supervisor_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
+      "不要用这个问开放式的技术难题，那些自己拍板。",
     inputSchema: {
       question: z.string().describe("要问 supervisor 的具体问题，带上判断需要的最小上下文"),
-      wait_seconds: z
-        .number()
-        .optional()
-        .describe("这次最多同步等多少秒；默认看 supervisor_agent.ask_wait_seconds（默认 0，不阻塞）"),
       task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
     },
   },
-  async ({ question, wait_seconds, task }, extra) => {
+  async ({ question, task }, extra) => {
     try {
       const result = await askSupervisor({
         question,
         task,
         opencodeSession: opencodeSessionOf(extra),
-        waitSeconds: wait_seconds,
       })
       return text(renderAsk(result, (await loadConfig()).supervisor_agent.label))
     } catch (error) {

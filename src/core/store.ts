@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto"
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
@@ -24,7 +25,7 @@ export interface Task {
   sessionID: string
   /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
   supervisorSession?: string
-  /** supervisor 正在同步等这个任务的转达/回话时记下开始时间；这时 host 的汇报和提问由等待那边直接带回。 */
+  /** okashi_wait 开始等待的时间；这时 host 的汇报和提问由等待方直接带回。 */
   waitingSince?: number
   status: TaskStatus
   createdAt: number
@@ -69,8 +70,6 @@ export interface Question {
   status: QuestionStatus
   answer?: string
   error?: string
-  /** host 正在 supervisor_ask 里同步等答复时记下截止时间；这时答复由等待那边直接返回，不再重复投 trigger。 */
-  waitingUntil?: number
   createdAt: number
   updatedAt: number
   turns: Turn[]
@@ -121,7 +120,15 @@ async function saveRecord<T extends Stamped>(collection: Collection, record: T):
   const tmp = `${path}.tmp`
   record.updatedAt = Date.now()
   await writeFile(tmp, JSON.stringify(record, null, 2) + "\n", "utf8")
-  await rename(tmp, path)
+  try {
+    await rename(tmp, path)
+  } catch (error) {
+    // Windows 下 supervisor_wait 读询问时可能短暂占用目标文件，只重试一次替换，不重复投递答复。
+    if (collection !== "questions" || process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM")
+      throw error
+    await sleep(10)
+    await rename(tmp, path)
+  }
 }
 
 async function listRecords<T>(collection: Collection): Promise<T[]> {
