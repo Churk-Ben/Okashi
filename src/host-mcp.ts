@@ -1,15 +1,15 @@
-/** 给 Astra（OpenCode 里）用的 MCP 服务（stdio）：管理力工 Sol（Codex CLI）。 */
+/** 给 host（现在是 OpenCode 里的 Astra）用的 MCP 服务（stdio）：管理 worker（现在是 Codex CLI 里的 Sol），有事还能问 supervisor。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
-import { askMiyu, waitAnswer, type AskResult } from "./ask.js"
+import { askSupervisor, waitAnswer, type AskResult } from "./ask.js"
 import { loadConfig } from "./config.js"
-import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./sol.js"
+import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./worker.js"
 
 const VERSION = "0.1.0"
 
-const server = new McpServer({ name: "okashi-sol", version: VERSION })
+const server = new McpServer({ name: "okashi-host", version: VERSION })
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean }
 
@@ -18,7 +18,7 @@ function text(value: string): ToolResult {
 }
 
 function failure(error: unknown): ToolResult {
-  return { content: [{ type: "text", text: `派活出错了：${(error as Error).message}` }], isError: true }
+  return { content: [{ type: "text", text: `出错了：${(error as Error).message}` }], isError: true }
 }
 
 function render(result: DispatchResult, label: string): string {
@@ -26,20 +26,20 @@ function render(result: DispatchResult, label: string): string {
   const thread = worker.threadID ? `，Codex thread ${worker.threadID}` : ""
   const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}${thread}，状态 ${worker.status}。`
   if (reply !== undefined) return `${head}\n${label} 的回话：\n${reply}`
-  return `${head}\n活已经派给 ${label}，还在干。稍后用 sol_wait 取回话。`
+  return `${head}\n活已经派给 ${label}，还在干。稍后用 worker_wait 取回话。`
 }
 
 server.registerTool(
-  "sol_dispatch",
+  "worker_dispatch",
   {
-    title: "派活给 Sol",
+    title: "派活给 worker",
     description:
-      "把一块活派给 Sol（Codex CLI 里的力工）：调查、实现、验证或审查。Sol 在 directory 里干活，" +
+      "把一块活派给 worker（劳务派遣，现在是 Codex CLI 里的 Sol）：调查、实现、验证或审查。worker 在 directory 里干活，" +
       "默认可以改该目录里的文件、跑命令，但不会等人审批。新力工要给 directory；接着同一个力工干就带上 worker。" +
-      "默认最多等 20 秒，没干完就返回「还在干」，之后用 sol_wait 继续等。等你拿到回话要自己核对结果。",
+      "默认最多等 20 秒，没干完就返回「还在干」，之后用 worker_wait 继续等。等你拿到回话要自己核对结果。",
     inputSchema: {
-      prompt: z.string().describe("派给 Sol 的活：目标、范围、限制，一次说清楚"),
-      directory: z.string().optional().describe("新力工必填：Sol 干活的项目目录"),
+      prompt: z.string().describe("派给 worker 的活：目标、范围、限制，一次说清楚"),
+      directory: z.string().optional().describe("新力工必填：worker 干活的项目目录"),
       worker: z.string().optional().describe("已有力工的 ID；不填就新开一个"),
       title: z.string().optional().describe("新力工的标题；不填从第一句话截"),
       wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 20，最多 300；0 表示派完就回"),
@@ -47,7 +47,8 @@ server.registerTool(
   },
   async ({ prompt, directory, worker, title, wait_seconds }) => {
     try {
-      return text(render(await dispatch({ prompt, directory, worker, title, waitSeconds: wait_seconds }), (await loadConfig()).worker_agent.label))
+      const result = await dispatch({ prompt, directory, worker, title, waitSeconds: wait_seconds })
+      return text(render(result, (await loadConfig()).worker_agent.label))
     } catch (error) {
       return failure(error)
     }
@@ -55,9 +56,9 @@ server.registerTool(
 )
 
 server.registerTool(
-  "sol_wait",
+  "worker_wait",
   {
-    title: "等 Sol 干完",
+    title: "等 worker 干完",
     description: "等某个力工这一轮的回话，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。",
     inputSchema: {
       worker: z.string().describe("力工 ID"),
@@ -74,7 +75,7 @@ server.registerTool(
 )
 
 server.registerTool(
-  "sol_status",
+  "worker_status",
   {
     title: "力工状态",
     description: "看一个力工的状态、目录、Codex thread，以及最近一次派活和回话。",
@@ -100,7 +101,7 @@ server.registerTool(
 )
 
 server.registerTool(
-  "sol_list",
+  "worker_list",
   {
     title: "力工列表",
     description: "列出最近用过的力工（ID、标题、状态、目录、更新时间）。",
@@ -121,22 +122,22 @@ server.registerTool(
   },
 )
 
-function renderAsk(result: AskResult): string {
+function renderAsk(result: AskResult, supervisorLabel: string): string {
   const { question, answer } = result
   if (answer !== undefined) return `询问 ${question.id} 已答复：\n${answer}`
-  return `询问 ${question.id} 已投给 Miyu（父会话 ${question.miyuSession}），还没回。稍后用 miyu_wait 继续等。`
+  return `询问 ${question.id} 已投给 ${supervisorLabel}（父会话 ${question.supervisorSession}），还没回。稍后用 supervisor_wait 继续等。`
 }
 
 server.registerTool(
-  "miyu_ask",
+  "supervisor_ask",
   {
-    title: "问 Miyu",
+    title: "问 supervisor",
     description:
-      "小决策直接问 Miyu（个人助手）：把问题和判断需要的最小上下文写清楚，Miyu 会把答复投回派活的 Miyu 父会话并返回回话。" +
-      "Miyu 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
-      "默认最多等 60 秒，没回就返回询问 id，再用 miyu_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
+      "小决策直接问 supervisor（代理智能体，现在是 Miyu）：把问题和判断需要的最小上下文写清楚，它会借派活的那次等待把答复带回来。" +
+      "supervisor 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
+      "默认最多等 60 秒，没回就返回询问 id，再用 supervisor_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
     inputSchema: {
-      question: z.string().describe("要问 Miyu 的具体问题，带上判断需要的最小上下文"),
+      question: z.string().describe("要问 supervisor 的具体问题，带上判断需要的最小上下文"),
       wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认看 supervisor_agent.ask_wait_seconds"),
       task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
     },
@@ -145,7 +146,8 @@ server.registerTool(
     try {
       const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta
       const opencodeSession = typeof meta?.["ai.opencode/sessionID"] === "string" ? (meta["ai.opencode/sessionID"] as string) : undefined
-      return text(renderAsk(await askMiyu({ question, task, opencodeSession, waitSeconds: wait_seconds })))
+      const result = await askSupervisor({ question, task, opencodeSession, waitSeconds: wait_seconds })
+      return text(renderAsk(result, (await loadConfig()).supervisor_agent.label))
     } catch (error) {
       return failure(error)
     }
@@ -153,18 +155,18 @@ server.registerTool(
 )
 
 server.registerTool(
-  "miyu_wait",
+  "supervisor_wait",
   {
-    title: "等 Miyu 回话",
-    description: "等某个 miyu_ask 询问的答复，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。",
+    title: "等 supervisor 回话",
+    description: "等某个 supervisor_ask 询问的答复，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。",
     inputSchema: {
-      question: z.string().describe("询问 id（miyu_ask 返回的 q_ 开头那个）"),
+      question: z.string().describe("询问 id（supervisor_ask 返回的 q_ 开头那个）"),
       wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
     },
   },
   async ({ question, wait_seconds }) => {
     try {
-      return text(renderAsk(await waitAnswer(question, wait_seconds)))
+      return text(renderAsk(await waitAnswer(question, wait_seconds), (await loadConfig()).supervisor_agent.label))
     } catch (error) {
       return failure(error)
     }

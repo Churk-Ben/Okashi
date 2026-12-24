@@ -9,8 +9,8 @@ export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
 
 export interface Turn {
-  /** miyu 是转给 Astra 的话，astra 是 Astra 的回话，sol 是力工的回话。 */
-  role: "miyu" | "astra" | "sol"
+  /** supervisor 是转给 host 的话，host 是 host 的回话，worker 是力工的回话。 */
+  role: "supervisor" | "host" | "worker"
   text: string
   at: number
 }
@@ -22,8 +22,8 @@ export interface Task {
   directory: string
   /** 绑定到本任务的 OpenCode 会话 ID。 */
   sessionID: string
-  /** 派这个任务给 Astra 的 Miyu 父会话；Astra 问 Miyu 小决策时回到这里。 */
-  miyuSession?: string
+  /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
+  supervisorSession?: string
   /** 有 Miyu 转达正在同步等这个任务时记下开始时间；Astra 才能用 miyu_ask 直接问。 */
   waitingSince?: number
   status: TaskStatus
@@ -64,7 +64,7 @@ export type QuestionStatus = "waiting" | "answered" | "failed"
 export interface Question {
   id: string
   taskID: string
-  miyuSession: string
+  supervisorSession: string
   question: string
   status: QuestionStatus
   answer?: string
@@ -165,12 +165,12 @@ export const loadWorker = (id: string) => loadRecord<Worker>("workers", id)
 export const saveWorker = (worker: Worker) => saveRecord("workers", worker)
 export const listWorkers = () => listRecords<Worker>("workers")
 
-export function newQuestion(taskID: string, miyuSession: string, question: string): Question {
+export function newQuestion(taskID: string, supervisorSession: string, question: string): Question {
   const at = now()
   return {
     id: newID("questions"),
     taskID,
-    miyuSession,
+    supervisorSession,
     question,
     status: "waiting",
     createdAt: at,
