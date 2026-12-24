@@ -22,3 +22,7 @@
 
 - `pnpm build`、`node dist/cli.js --help`、`node --test tests/*.test.js`（7 个用例）通过。
 - `npm pack --dry-run` 列出 12 个文件（README、config.example.toml、dist/*.js、package.json），约 16.6 kB，不含 `napcat/`、`src/`、`tests/`。
+
+## 许可证
+
+- 2026-12-24：按挼挼要求改用 MIT 非商业许可：新增 LICENSE（MIT 正文加「仅限非商业用途，商用需书面许可」一条），package.json 的 license 写成 `SEE LICENSE IN LICENSE`（MIT-NC 不是 SPDX 标准标识符）。
