@@ -1,0 +1,39 @@
+name: Publish
+
+# 推 v* 标签时由 GitHub Actions 用 OIDC 可信发布到 npm，不需要在仓库里放 token。
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      # 可信发布要求较新的 npm CLI
+      - run: npm install -g npm@latest
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: 检查标签与包版本一致
+        run: |
+          node -e "const v = require('./package.json').version; const tag = process.env.GITHUB_REF_NAME; if (tag !== 'v' + v) { console.error('标签 ' + tag + ' 与版本 ' + v + ' 不一致'); process.exit(1) }"
+
+      - run: pnpm test
+
+      - run: npm publish --access public --provenance
