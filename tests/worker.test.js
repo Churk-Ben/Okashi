@@ -1,62 +1,184 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp } from "node:fs/promises"
+import { EventEmitter, once } from "node:events"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Codex } from "@openai/codex-sdk"
-import { dispatch } from "../dist/core/worker.js"
+import { OpenCode } from "../dist/core/opencode.js"
+import { dispatch, waitWorker, watchWorker } from "../dist/core/worker.js"
 
-test("力工初始提示词只在新线程第一轮发送，记录里只保留宿主原话", async () => {
-  const originalStart = Codex.prototype.startThread
-  const originalResume = Codex.prototype.resumeThread
-  const runs = []
-  let nextID = 1
-
-  Codex.prototype.startThread = function () {
-    const thread = {
-      id: null,
-      async run(input) {
-        runs.push({ thread: "new", input })
-        thread.id = `thread_${nextID++}`
-        return { finalResponse: `收到：${input}` }
-      },
-    }
-    return thread
-  }
-  Codex.prototype.resumeThread = function (id) {
-    return {
-      id,
-      async run(input) {
-        runs.push({ thread: id, input })
-        return { finalResponse: `收到：${input}` }
-      },
-    }
-  }
-
+async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "okashi-worker-"))
+  const oldHome = process.env.OKASHI_HOME
+  const oldConfig = process.env.OKASHI_CONFIG
   process.env.OKASHI_HOME = home
-  delete process.env.OKASHI_CONFIG
-  try {
-    const first = await dispatch({ prompt: "先查启动为什么慢。", directory: "E:/fake/project", waitSeconds: 5 })
-    assert.equal(runs.length, 1)
-    assert.equal(runs[0].thread, "new")
-    assert.match(runs[0].input, /力工（worker/)
-    assert.match(runs[0].input, /先查启动为什么慢。/)
-    assert.equal(first.worker.turns[0].text, "先查启动为什么慢。")
-    assert.ok(first.worker.threadID)
-
-    const second = await dispatch({ worker: first.worker.id, prompt: "再修掉重复读取。", waitSeconds: 5 })
-    assert.equal(runs.length, 2)
-    assert.equal(runs[1].thread, first.worker.threadID)
-    assert.equal(runs[1].input, "再修掉重复读取。")
-    const hostTurns = second.worker.turns.filter((turn) => turn.role === "host")
-    assert.deepEqual(
-      hostTurns.map((turn) => turn.text),
-      ["先查启动为什么慢。", "再修掉重复读取。"],
-    )
-  } finally {
-    Codex.prototype.startThread = originalStart
-    Codex.prototype.resumeThread = originalResume
-    delete process.env.OKASHI_HOME
+  process.env.OKASHI_CONFIG = join(home, "config.toml")
+  t.after(async () => {
+    if (oldHome === undefined) delete process.env.OKASHI_HOME
+    else process.env.OKASHI_HOME = oldHome
+    if (oldConfig === undefined) delete process.env.OKASHI_CONFIG
+    else process.env.OKASHI_CONFIG = oldConfig
+    await rm(home, { recursive: true, force: true })
+  })
+  const errors = t.mock.method(console, "error", () => {})
+  const messages = []
+  const events = new EventEmitter()
+  const runs = []
+  const thread = (id, options) => ({
+    id: id ?? "thread_1",
+    async runStreamed(input, { signal }) {
+      runs.push({ id, input, options, signal })
+      const next = once(events, "finish")
+      async function* stream() {
+        yield { type: "thread.started", thread_id: id ?? "thread_1" }
+        yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
+        const [text] = await next
+        if (!text) {
+          yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
+          return
+        }
+        yield { type: "item.completed", item: { type: "agent_message", text } }
+        yield { type: "turn.completed" }
+      }
+      return { events: stream() }
+    },
+  })
+  t.mock.method(Codex.prototype, "startThread", (options) => thread(undefined, options))
+  t.mock.method(Codex.prototype, "resumeThread", thread)
+  t.mock.method(OpenCode, "connect", async () => ({
+    async prompt(session, text) {
+      const id = text.match(/w_[0-9a-f]{8}/)[0]
+      const saved = JSON.parse(readFileSync(join(home, "workers", id + ".json"), "utf8"))
+      messages.push({ session, text, saved })
+      events.emit("sent")
+      if (session === "host_b") throw new Error("PRIVATE_DELIVERY")
+    },
+  }))
+  async function finish(text) {
+    const sent = once(events, "sent")
+    events.emit("finish", text)
+    await sent
+    return messages.at(-1)
   }
+  return { messages, events, runs, finish, errors }
+}
+
+test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t) => {
+  const { messages, events, runs, finish, errors } = await fixture(t)
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const first = await dispatch({
+    prompt: "先查启动为什么慢。",
+    directory: "E:/fake/project",
+    opencodeSession: "host_a",
+  })
+  const worker = first.worker.id
+  const a = { worker, opencodeSession: "host_a" }
+  const b = { worker, opencodeSession: "host_b" }
+  assert.equal(first.stillRunning, true)
+  assert.equal(first.worker.turns[0].text, "先查启动为什么慢。")
+  assert.equal(runs[0].id, undefined)
+  assert.match(runs[0].input, /力工（worker/)
+  assert.match(runs[0].input, /先查启动为什么慢。/)
+  await assert.rejects(watchWorker({ worker }))
+  await assert.rejects(watchWorker({ ...a, afterSeconds: 0 }))
+  const other = await import("../dist/core/worker.js?other")
+  await assert.rejects(other.watchWorker(a))
+  await Promise.all([watchWorker({ ...a, afterSeconds: 1 }), watchWorker(a)])
+  await assert.rejects(watchWorker({ ...b, cancel: true }))
+  t.mock.timers.tick(59000)
+  assert.equal(messages.length, 0)
+  const reminder = once(events, "sent")
+  t.mock.timers.tick(1000)
+  await reminder
+  assert.equal(messages[0].session, "host_a")
+  assert.equal(messages[0].saved.status, "running")
+  assert.ok(messages[0].text.includes("item.started"))
+  assert.ok(messages[0].text.includes("command_execution"))
+  assert.ok(!messages[0].text.includes("PRIVATE_COMMAND"))
+  t.mock.timers.tick(60000)
+  assert.equal((await waitWorker(worker, 0)).stillRunning, true)
+  await watchWorker(a)
+  const report = "Basic usage\ntoken: number\nsecret: boolean"
+  const done = await finish(`${report}\nBearer PRIVATE_KEY`)
+  assert.equal(done.session, "host_a")
+  assert.equal(done.saved.status, "done")
+  assert.ok(done.text.includes(report))
+  assert.ok(done.saved.turns.at(-1).text.includes(report))
+  assert.ok(!JSON.stringify(done).includes("PRIVATE_KEY"))
+  assert.equal((await watchWorker(a)).reply, done.saved.turns.at(-1).text)
+  assert.equal(first.worker.status, "running")
+  assert.ok(done.saved.threadID)
+
+  const next = { ...b, prompt: "再修掉重复读取。" }
+  const results = await Promise.allSettled([dispatch(next), other.dispatch(next)])
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1)
+  assert.equal(runs.length, 2)
+  assert.equal(runs[1].id, done.saved.threadID)
+  assert.equal(runs[1].input, next.prompt)
+  assert.deepEqual(runs[1].options, runs[0].options)
+  await assert.rejects(watchWorker(a))
+  const owner = results[0].status === "fulfilled" ? watchWorker : other.watchWorker
+  await Promise.all([owner(b), owner({ ...b, cancel: true })])
+  await owner({ ...b, cancel: true })
+  t.mock.timers.tick(60000)
+  assert.equal((await waitWorker(worker, 0)).stillRunning, true)
+  assert.equal(messages.length, 2)
+  const failed = await finish()
+  assert.equal(failed.session, "host_b")
+  assert.equal(failed.saved.status, "failed")
+  assert.ok(failed.saved.error)
+  assert.ok(!JSON.stringify(failed).includes("PRIVATE_ERROR"))
+  assert.equal((await watchWorker(b)).worker.status, "failed")
+  await assert.rejects(watchWorker(a))
+  await assert.rejects(waitWorker(worker, 0))
+  assert.equal(errors.mock.callCount(), 1)
+  const log = errors.mock.calls[0].arguments.join(" ")
+  assert.ok(log.includes(worker))
+  assert.ok(!log.includes("PRIVATE_DELIVERY"))
+
+  t.mock.timers.reset()
+  const third = await dispatch({ worker, prompt: "复核" })
+  assert.equal(third.worker.opencodeSession, undefined)
+  await assert.rejects(watchWorker(b))
+  events.emit("finish", "复核完毕")
+  assert.equal((await waitWorker(worker, 2)).reply, "复核完毕")
+  assert.equal(messages.length, 3)
+})
+
+test("执行超时落盘后通知，迟到事件不能改写已续派的结果", async (t) => {
+  const { events, messages, runs, finish } = await fixture(t)
+  await writeFile(process.env.OKASHI_CONFIG, "[worker_agent]\nturn_timeout_seconds = 1\n")
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const first = await dispatch({ directory: "E:/fake/project", prompt: "检查", opencodeSession: "host_a" })
+  const a = { worker: first.worker.id, opencodeSession: "host_a" }
+  await watchWorker({ ...a, afterSeconds: 2 })
+  const sent = once(events, "sent")
+  t.mock.timers.tick(1000)
+  await sent
+  assert.equal(runs[0].signal.aborted, true)
+  assert.equal(messages[0].saved.status, "failed")
+  assert.ok(messages[0].saved.error)
+  assert.ok(messages[0].text.includes(messages[0].saved.error))
+  t.mock.timers.tick(1000)
+  await dispatch({ ...a, prompt: "核对已执行的操作" })
+  const done = await finish("已核对")
+  assert.equal(done.saved.status, "done")
+  assert.equal(done.saved.error, undefined)
+  assert.equal((await waitWorker(a.worker, 0)).reply, "已核对")
+  assert.equal(messages.length, 2)
+})
+
+test("终态保存失败仍向派活会话发送一次脱敏结果和警示", async (t) => {
+  const { messages, finish } = await fixture(t)
+  const { worker } = await dispatch({ directory: "E:/fake/project", prompt: "检查", opencodeSession: "host_a" })
+  // 用同名目录阻止写入终态临时文件，保留磁盘上的运行记录。
+  await mkdir(join(process.env.OKASHI_HOME, "workers", worker.id + ".json.tmp"))
+  const done = await finish("检查完成\nAuthorization: Basic PRIVATE_AUTH")
+  assert.equal(messages.length, 1)
+  assert.equal(done.session, "host_a")
+  assert.equal(done.saved.status, "running")
+  assert.ok(done.text.includes("检查完成"))
+  assert.ok(!done.text.includes("PRIVATE_AUTH"))
 })

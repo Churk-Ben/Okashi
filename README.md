@@ -50,9 +50,11 @@ command = ["npx", "-y", "@churk_ben/okashi", "supervisor-mcp"]
 
 ### 派活和验收
 
-宿主用 `worker_dispatch` 派活，传项目目录 `directory` 和要求 `prompt`。默认最多等 20 秒，可用 `wait_seconds` 调整，设为 0 就派完即回。还没完成时，用 `worker_wait(worker)` 传入力工 ID 继续等。用 `worker_list` 查力工 ID，用 `worker_status(worker)` 查状态。
+宿主用 `worker_dispatch` 派活，传项目目录 `directory` 和要求 `prompt`，立即拿到力工 ID。力工干活期间，你可以继续补充要求。力工完成、失败或超时时，派活的宿主会话会收到通知。宿主核对结果后，可以用原力工 ID `worker` 和新的 `prompt` 继续派活。
 
-这一轮结束后，宿主核对结果。要让同一力工继续做，用 `worker_dispatch` 传原力工 ID `worker` 和新的 `prompt`。
+你也可以说：“如果两分钟还没查完，先告诉我进度。”宿主用 `worker_watch(worker, after_seconds: 120)` 设置一次提醒。到点还没结束，宿主会收到当前进度，可以再设提醒。提前结束就只收结果。
+
+提醒默认在 60 秒后发给本轮派活的宿主会话。重新设置会覆盖上次提醒，`worker_watch(worker, cancel: true)` 只取消提醒。提醒不会中断力工，也不影响结束通知。
 
 ### 汇报、提问和等待
 
@@ -60,12 +62,13 @@ command = ["npx", "-y", "@churk_ben/okashi", "supervisor-mcp"]
 
 门户用 `okashi_answer(question, answer)` 回答，`question` 填询问 ID，`answer` 填答复。
 
-转达和提问成功只表示消息已发出。双方通常会自动收到回话，也可以主动等待。
+转达、派活和提问成功只表示消息已发出。通常会自动收到回话，需要时也可以主动等：
 
 - 门户用 `okashi_wait(task)` 等宿主回话或提问，传任务 ID。
 - 宿主用 `supervisor_wait(question)` 等门户答复，传询问 ID。
+- 宿主用 `worker_wait(worker)` 等力工回话，传力工 ID。用 `worker_list` 找回 ID，用 `worker_status(worker)` 查看状态。
 
-两者都可以传 `wait_seconds`，默认配置下等 60 秒，最多可等 300 秒。等待超时不会取消任务，可以用原 ID 继续等，无需重新转达或提问。
+三个等待工具都可以传 `wait_seconds`，默认配置下等 60 秒，最多可等 300 秒。等待超时不会取消任务，可以用原 ID 继续等。要限制力工单轮执行时长，可设置 `worker_agent.turn_timeout_seconds`，默认不限时。
 
 ## 配置与迁移
 
@@ -75,5 +78,6 @@ command = ["npx", "-y", "@churk_ben/okashi", "supervisor-mcp"]
 
 ### 从旧版迁移
 
-- `okashi_delegate` 和 `supervisor_ask` 会忽略旧调用传入的 `wait_seconds`。请删掉这个参数，需要等待时分别在 `okashi_wait` 和 `supervisor_wait` 中传入。若自定义提示词里写了旧用法，也请一并更新。
-- 旧配置 `host_agent.reply_wait_seconds` 和 `supervisor_agent.ask_wait_seconds` 仍能读取，但不再生效，可以删除。力工的等待方式不变。
+- `okashi_delegate`、`supervisor_ask` 和 `worker_dispatch` 会忽略旧调用传入的 `wait_seconds`。请只在等待工具中传入这个参数，并更新使用旧写法的自定义提示词。
+- 旧配置 `host_agent.reply_wait_seconds`、`supervisor_agent.ask_wait_seconds` 和 `worker_agent.dispatch_wait_seconds` 仍能读取，但不再生效，可以删除。
+- 旧力工未记录派活会话时，宿主用 `worker_status` 或 `worker_wait` 取回结果。下一轮从 OpenCode 派活即可接收通知。
