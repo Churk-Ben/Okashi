@@ -3,6 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod"
+import { askMiyu, waitAnswer, type AskResult } from "./ask.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, type DispatchResult } from "./sol.js"
 
 const VERSION = "0.1.0"
@@ -113,6 +114,56 @@ server.registerTool(
         return `${worker.id}  ${worker.status}  ${at}  ${worker.title}  (${worker.directory})`
       })
       return text(lines.join("\n"))
+    } catch (error) {
+      return failure(error)
+    }
+  },
+)
+
+function renderAsk(result: AskResult): string {
+  const { question, answer } = result
+  if (answer !== undefined) return `询问 ${question.id} 已答复：\n${answer}`
+  return `询问 ${question.id} 已投给 Miyu（父会话 ${question.miyuSession}），还没回。稍后用 miyu_wait 继续等。`
+}
+
+server.registerTool(
+  "miyu_ask",
+  {
+    title: "问 Miyu",
+    description:
+      "小决策直接问 Miyu（个人助手）：把问题和判断需要的最小上下文写清楚，Miyu 会把答复投回派活的 Miyu 父会话并返回回话。" +
+      "Miyu 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
+      "默认最多等 30 秒，没回就返回询问 id，再用 miyu_wait 继续等。不要用这个问开放式的技术难题，那些自己拍板。",
+    inputSchema: {
+      question: z.string().describe("要问 Miyu 的具体问题，带上判断需要的最小上下文"),
+      wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 30，最多 300"),
+      task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
+    },
+  },
+  async ({ question, wait_seconds, task }, extra) => {
+    try {
+      const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta
+      const opencodeSession = typeof meta?.["ai.opencode/sessionID"] === "string" ? (meta["ai.opencode/sessionID"] as string) : undefined
+      return text(renderAsk(await askMiyu({ question, task, opencodeSession, waitSeconds: wait_seconds })))
+    } catch (error) {
+      return failure(error)
+    }
+  },
+)
+
+server.registerTool(
+  "miyu_wait",
+  {
+    title: "等 Miyu 回话",
+    description: "等某个 miyu_ask 询问的答复，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。",
+    inputSchema: {
+      question: z.string().describe("询问 id（miyu_ask 返回的 q_ 开头那个）"),
+      wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
+    },
+  },
+  async ({ question, wait_seconds }) => {
+    try {
+      return text(renderAsk(await waitAnswer(question, wait_seconds)))
     } catch (error) {
       return failure(error)
     }

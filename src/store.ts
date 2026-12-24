@@ -22,6 +22,10 @@ export interface Task {
   directory: string
   /** 绑定到本任务的 OpenCode 会话 ID。 */
   sessionID: string
+  /** 派这个任务给 Astra 的 Miyu 父会话；Astra 问 Miyu 小决策时回到这里。 */
+  miyuSession?: string
+  /** 有 Miyu 转达正在同步等这个任务时记下开始时间；Astra 才能用 miyu_ask 直接问。 */
+  waitingSince?: number
   status: TaskStatus
   createdAt: number
   updatedAt: number
@@ -44,11 +48,26 @@ export interface Worker {
   turns: Turn[]
 }
 
+export type QuestionStatus = "waiting" | "answered" | "failed"
+
+/** Astra 问 Miyu 的一个小决策；问题投进父会话，答复写回这里。 */
+export interface Question {
+  id: string
+  taskID: string
+  miyuSession: string
+  question: string
+  status: QuestionStatus
+  answer?: string
+  error?: string
+  createdAt: number
+  updatedAt: number
+  turns: Turn[]
+}
+
 export interface Stamped {
   id: string
   createdAt: number
   updatedAt: number
-  turns: Turn[]
 }
 
 /** 任务数据目录，默认 ~/.okashi，可用 OKASHI_HOME 改。 */
@@ -59,6 +78,7 @@ export function home(): string {
 const COLLECTIONS = {
   tasks: { prefix: "t_", pattern: /^t_[0-9a-f]{8}$/ },
   workers: { prefix: "w_", pattern: /^w_[0-9a-f]{8}$/ },
+  questions: { prefix: "q_", pattern: /^q_[0-9a-f]{8}$/ },
 } as const
 
 type Collection = keyof typeof COLLECTIONS
@@ -134,3 +154,21 @@ export function newWorker(directory: string, title: string): Worker {
 export const loadWorker = (id: string) => loadRecord<Worker>("workers", id)
 export const saveWorker = (worker: Worker) => saveRecord("workers", worker)
 export const listWorkers = () => listRecords<Worker>("workers")
+
+export function newQuestion(taskID: string, miyuSession: string, question: string): Question {
+  const at = now()
+  return {
+    id: newID("questions"),
+    taskID,
+    miyuSession,
+    question,
+    status: "waiting",
+    createdAt: at,
+    updatedAt: at,
+    turns: [],
+  }
+}
+
+export const loadQuestion = (id: string) => loadRecord<Question>("questions", id)
+export const saveQuestion = (question: Question) => saveRecord("questions", question)
+export const listQuestions = () => listRecords<Question>("questions")
