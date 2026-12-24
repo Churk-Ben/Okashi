@@ -55,9 +55,7 @@ server.registerTool(
       supervisor_session: z
         .string()
         .optional()
-        .describe(
-          '发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；记进任务，host 问小决策时回到这个会话',
-        ),
+        .describe('发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；host 的提问和汇报会发回这个会话'),
     },
   },
   async ({ message, directory, task, title, supervisor_session }) => {
@@ -81,7 +79,7 @@ server.registerTool(
   {
     title: "回答 host 的提问",
     description:
-      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger。",
+      "回答 host 通过 supervisor_ask 提出的问题：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger。",
     inputSchema: {
       question: z.string().describe("询问 id（okashi_wait 或自动唤醒消息里返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),
