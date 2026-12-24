@@ -55,7 +55,11 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
     assert.ok(list.includes(id))
 
     // 同一个任务的后续追问走同一个会话。
-    const next = await call(client, "okashi_delegate", { task: id, message: "只改重复读取配置的地方。", wait_seconds: 5 })
+    const next = await call(client, "okashi_delegate", {
+      task: id,
+      message: "只改重复读取配置的地方。",
+      wait_seconds: 5,
+    })
     assert.match(next, /收到：只改重复读取配置的地方/)
     assert.equal(fake.sessions.size, 1)
   } finally {

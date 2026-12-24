@@ -1,0 +1,17 @@
+# 依赖与构建产物
+**/node_modules/**
+**/dist/**
+**/*.tsbuildinfo
+
+# 锁文件与压缩文件
+**/package-lock.json
+**/yarn.lock
+**/pnpm-lock.yaml
+**/bun.lockb
+**/*.min.*
+
+# 本地运行数据
+**/.okashi/**
+
+# 项目说明单独维护
+**/*.md

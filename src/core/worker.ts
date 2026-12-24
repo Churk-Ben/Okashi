@@ -60,9 +60,7 @@ function startTurn(worker: Worker, prompt: string, settings: WorkerSettings, tim
   const promise = (async () => {
     try {
       const options = threadOptions(worker, settings)
-      const thread = worker.threadID
-        ? codex.resumeThread(worker.threadID, options)
-        : codex.startThread(options)
+      const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
       const turnOptions = timeoutSeconds > 0 ? { signal: AbortSignal.timeout(timeoutSeconds * 1000) } : {}
       const turn = await thread.run(prompt, turnOptions)
       if (thread.id) worker.threadID = thread.id

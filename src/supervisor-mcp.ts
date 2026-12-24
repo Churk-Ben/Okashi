@@ -52,7 +52,9 @@ server.registerTool(
       supervisor_session: z
         .string()
         .optional()
-        .describe("发这条转达的 supervisor 会话 ID（环境里的 <session id=\"…\">）；记进任务，host 问小决策时回到这个会话"),
+        .describe(
+          '发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；记进任务，host 问小决策时回到这个会话',
+        ),
       wait_seconds: z.number().optional().describe("这次最多同步等多少秒，默认 20，最多 300；0 表示发完就回"),
     },
   },
@@ -77,7 +79,8 @@ server.registerTool(
   "okashi_answer",
   {
     title: "回答 host 的提问",
-    description: "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 host。",
+    description:
+      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复，答复会送回正在等它的 host。",
     inputSchema: {
       question: z.string().describe("询问 id（okashi_delegate / okashi_wait 返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),

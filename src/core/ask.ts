@@ -53,7 +53,10 @@ export async function askSupervisor(input: AskInput): Promise<AskResult> {
   const question = newQuestion(task.id, task.supervisorSession, text)
   await saveQuestion(question)
   const supervisor = (await loadConfig()).supervisor_agent
-  return poll(question.id, clampWait(input.waitSeconds, supervisor.ask_wait_seconds, supervisor.max_wait_seconds) * 1000)
+  return poll(
+    question.id,
+    clampWait(input.waitSeconds, supervisor.ask_wait_seconds, supervisor.max_wait_seconds) * 1000,
+  )
 }
 
 /** 继续等某个询问的答复。 */

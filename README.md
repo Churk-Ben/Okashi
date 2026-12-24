@@ -99,10 +99,11 @@ host 侧在 OpenCode 的 `opencode.jsonc` 里登记：
 okashi supervisor-mcp          # 启动 supervisor 侧 MCP 服务（stdio）
 okashi host-mcp                # 启动 host 侧 MCP 服务（stdio）
 okashi check-release v0.1.1    # 校验发布标签、版本和 CHANGELOG 发布说明
+okashi hooks install           # 把本地 Git 的 core.hooksPath 指向 .githooks
 okashi help [command]          # 查看帮助
 ```
 
-`check-release` 不填标签时读取 `GITHUB_REF_NAME`，供本地和发布工作流共用。
+`check-release` 不填标签时读取 `GITHUB_REF_NAME`，供本地和发布工作流共用。`hooks install` 用于给当前仓库启用提交前格式化钩子。
 
 ## 目录结构
 
@@ -135,7 +136,11 @@ pnpm install
 pnpm build                                  # 编译 src/ 到 dist/；dist/ 不入库
 pnpm typecheck
 pnpm test                                   # node --test tests/*.test.js，使用假 OpenCode 服务
+pnpm format                                 # 用 Prettier 格式化主要代码
+pnpm format:check                           # 检查主要代码格式
 node dist/cli.js check-release v<版本>       # 发版前校验标签、版本和发布说明
 ```
+
+克隆后构建并运行一次 `node dist/cli.js hooks install`（或在仓库内运行 `okashi hooks install`），即可把本地 Git 的 `core.hooksPath` 指向 `.githooks`；提交前钩子只对本次暂存的文件运行 Prettier 并把结果重新加入暂存区。它不依赖额外常驻服务，也不会在 `pnpm install` 时自动执行。
 
 普通回归不需要真实模型；改完代码后记得重新构建，并重启或重连各 MCP 客户端登记的进程，让新入口或新工具清单生效。开发和提交约定见 [AGENTS.md](AGENTS.md)，每项变更在 `CHANGELOG/entries/` 留中文记录。

@@ -145,7 +145,8 @@ server.registerTool(
   async ({ question, wait_seconds, task }, extra) => {
     try {
       const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta
-      const opencodeSession = typeof meta?.["ai.opencode/sessionID"] === "string" ? (meta["ai.opencode/sessionID"] as string) : undefined
+      const opencodeSession =
+        typeof meta?.["ai.opencode/sessionID"] === "string" ? (meta["ai.opencode/sessionID"] as string) : undefined
       const result = await askSupervisor({ question, task, opencodeSession, waitSeconds: wait_seconds })
       return text(renderAsk(result, (await loadConfig()).supervisor_agent.label))
     } catch (error) {

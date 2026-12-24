@@ -37,6 +37,21 @@ program
     }
   })
 
+program
+  .command("hooks")
+  .description("本地开发钩子")
+  .command("install")
+  .description("把 Git 的 core.hooksPath 指向仓库里的 .githooks")
+  .action(async () => {
+    const { installHooks } = await import("./commands/hooks.js")
+    try {
+      console.log(installHooks())
+    } catch (error) {
+      console.error(`钩子安装失败：${(error as Error).message}`)
+      process.exitCode = 1
+    }
+  })
+
 if (process.argv.length <= 2) {
   program.outputHelp()
 } else {

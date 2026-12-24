@@ -105,7 +105,9 @@ export async function loadConfig(): Promise<Config> {
     }
     const result = configSchema.safeParse(raw)
     if (!result.success) {
-      const issues = result.error.issues.map((issue) => `${issue.path.join(".") || "(根)"}：${issue.message}`).join("；")
+      const issues = result.error.issues
+        .map((issue) => `${issue.path.join(".") || "(根)"}：${issue.message}`)
+        .join("；")
       throw new Error(`Okashi 配置有问题（${path}）：${issues}`)
     }
     config = result.data
