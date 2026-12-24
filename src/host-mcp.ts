@@ -43,13 +43,13 @@ server.registerTool(
   {
     title: "派活给 worker",
     description:
-      "宿主的主要职责是理解目标、拆解任务、派活给力工、核对结果和向门户汇报；调查和实现优先派给 worker（劳务派遣，运行在 Codex CLI 里），" +
-      "不要一上来自己全干。worker 在 directory 里干活：调查、实现、验证或审查；默认可以改该目录里的文件、跑命令，但不会等人审批。" +
-      "新力工要给 directory；接着同一个力工干就带上 worker。投递后立即返回力工 ID，可结束本次响应。" +
-      "完成、失败或执行超时后自动唤醒派活会话。需要中途提醒用 worker_watch，缺少会话或未收到通知用 worker_wait 或 worker_status。" +
-      "拿到回话后要自己核对改动、测试和证据再向门户汇报。",
+      "派 worker（Codex CLI）在 directory 中调查、实现、验证或审查；默认可改文件、跑命令，不等待审批。可先派只读调查，实现按已汇报方案的步骤派发。" +
+      "新力工必填 directory，续派带 worker ID。投递后立即返回 ID，可结束本次响应。" +
+      "完成、失败或执行超时后自动唤醒派活会话；中途提醒用 worker_watch，缺少会话或未收到通知用 worker_wait 或 worker_status。取回结果后由宿主按方案验收并汇报。",
     inputSchema: {
-      prompt: z.string().describe("派给 worker 的活：目标、范围、限制，一次说清楚"),
+      prompt: z
+        .string()
+        .describe("调查写清问题、只读范围和所需证据；实施写清方案步骤、目标、范围、限制、验收标准和所需证据"),
       directory: z.string().optional().describe("新力工必填：worker 干活的项目目录"),
       worker: z.string().optional().describe("已有力工的 ID；不填就新开一个"),
       title: z.string().optional().describe("新力工的标题；不填从第一句话截"),
@@ -186,11 +186,10 @@ server.registerTool(
   {
     title: "向门户汇报",
     description:
-      "把这一轮的进展、结果或需要门户知道的事实发回 supervisor（门户智能体）。消息先落盘进任务记录，再自动往派活的门户会话投一条 trigger，" +
-      "不阻塞你当前会话。每轮进展和最终结果都用它汇报，不要只写在自己的最终回复里；门户需要继续转达时会用 okashi_delegate 回来。" +
-      "可带 task，不填就从当前 OpenCode 会话找。",
+      "向门户简报方案、进展和验收结果。派发实现任务或自己修改前必须汇报方案，简单任务也先用一句话说明打算。需确认的事项另用 supervisor_ask。" +
+      "消息先落盘，再尝试唤醒门户，不阻塞当前会话。task 不填时按当前 OpenCode 会话找任务；无门户直接指挥时向用户汇报。",
     inputSchema: {
-      message: z.string().describe("给门户的汇报：完成了什么、改动或证据、遗留风险和需要门户或用户决定的事"),
+      message: z.string().describe("给门户的简报：实施方案，或进展与验收结果；附必要证据、风险和待确认项"),
       task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
     },
   },
@@ -217,10 +216,9 @@ server.registerTool(
   {
     title: "问 supervisor",
     description:
-      "小决策直接问 supervisor（门户智能体）：把问题和判断需要的最小上下文写清楚。问题落盘并投递后立即返回询问 ID，不等答复。" +
-      "门户答复后会自动唤醒你继续。需要主动等待时，用询问 ID 调 supervisor_wait。" +
-      "supervisor 觉得该由挼挼决定的，会回「待挼挼确认」和要确认什么，这时先暂停这块活并汇报。" +
-      "不要用这个问开放式的技术难题，那些自己拍板。",
+      "向门户确认重大决策、需求或方案中的歧义，以及超出授权、影响目标或限制的事项。写清问题、影响和必要上下文；授权内的小决策自主判断。" +
+      "问题落盘并投递后立即返回询问 ID，答复会自动唤醒你，也可用 supervisor_wait 等待。确认前暂停相关实施，可继续其他工作；门户仍待用户确认时继续等待。" +
+      "无门户直接指挥时向用户确认。",
     inputSchema: {
       question: z.string().describe("要问 supervisor 的具体问题，带上判断需要的最小上下文"),
       task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
