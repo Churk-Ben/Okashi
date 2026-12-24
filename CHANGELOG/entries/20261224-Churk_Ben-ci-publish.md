@@ -9,7 +9,7 @@
 `@churk_ben/okashi` 的发包改由 CI 做，本地不再手动 `npm publish`。
 
 - 新增 `.github/workflows/publish.yml`：推 `v*` 标签时触发，用 GitHub OIDC 可信发布（`id-token: write`），带 `--provenance`，不带任何 token secret。
-- 发布前检查标签 `vX.Y.Z` 与 `package.json` 的版本一致，再跑 `pnpm test` 和 `npm publish --access public`。
+- 发布前检查标签 `vX.Y.Z` 与 `package.json` 的版本一致，再跑 `pnpm build`、`pnpm test` 和 `npm publish --access public`。
 
 ## 兼容性与迁移
 
@@ -19,4 +19,4 @@
 
 ## 验证
 
-- 工作流尚未在 GitHub 上实际跑过，待首次打标签后确认。
+- 首次打 `v0.1.1` 标签时 `pnpm test` 因缺少 `dist/` 一直等待，取消后在工作流里补上 `pnpm build` 再试。
