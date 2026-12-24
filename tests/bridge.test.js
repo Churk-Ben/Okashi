@@ -6,16 +6,33 @@ import { fileURLToPath } from "node:url"
 import { dirname } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+import { startFakeMiyu } from "./helpers/fake-miyu.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
 
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
 
-async function openClient(fake) {
+async function openClient(fake, miyu) {
+  const env = { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile }
+  if (miyu) env.MIYU_HOME = miyu.home
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [cliEntry, "supervisor-mcp"],
-    env: { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile },
+    env,
+    stderr: "inherit",
+  })
+  const client = new Client({ name: "okashi-test", version: "0.0.0" })
+  await client.connect(transport)
+  return client
+}
+
+async function openHostClient(fake, miyu) {
+  const env = { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile }
+  if (miyu) env.MIYU_HOME = miyu.home
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliEntry, "host-mcp"],
+    env,
     stderr: "inherit",
   })
   const client = new Client({ name: "okashi-test", version: "0.0.0" })
@@ -145,6 +162,84 @@ test("host 中途提问：转达提前带回问题，回答后继续等到回话
   } finally {
     delete process.env.OKASHI_HOME
     await client.close()
+    await fake.close()
+  }
+})
+
+test("默认转达不阻塞，host 汇报自动唤醒门户", async () => {
+  const fake = await startFakeOpenCode({ replyDelayMs: 1000 })
+  const miyu = await startFakeMiyu()
+  const client = await openClient(fake, miyu)
+  const host = await openHostClient(fake, miyu)
+  try {
+    const started = Date.now()
+    const out = await call(client, "okashi_delegate", {
+      message: "查一下启动慢的原因。",
+      directory: "E:/fake/project",
+      supervisor_session: "01a2a37d-test",
+    })
+    assert.ok(Date.now() - started < 800, "默认不等 host 跑完")
+    assert.match(out, /不阻塞当前会话/)
+    assert.doesNotMatch(out, /状态 replied/)
+    const id = out.match(taskID)[0]
+    const [session] = [...fake.sessions.values()]
+    assert.equal(session.prompts.length, 1)
+
+    const reported = await call(host, "supervisor_report", {
+      message: "阶段汇报：已经定位到重复读取配置。",
+      task: id,
+    })
+    assert.match(reported, /已自动唤醒门户/)
+    assert.equal(miyu.messages.length, 1)
+    assert.equal(miyu.messages[0].session, "01a2a37d-test")
+    assert.equal(miyu.messages[0].from, "okashi")
+    assert.match(miyu.messages[0].text, /阶段汇报：已经定位到重复读取配置/)
+    assert.match(miyu.messages[0].text, new RegExp(id))
+
+    const status = await call(client, "okashi_status", { task: id })
+    assert.match(status, /状态：replied/)
+    assert.match(status, /最近回话：阶段汇报：已经定位到重复读取配置。/)
+    const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
+    assert.match(waited, /阶段汇报：已经定位到重复读取配置/)
+  } finally {
+    await host.close()
+    await client.close()
+    await miyu.close()
+    await fake.close()
+  }
+})
+
+test("默认提问不阻塞，门户答复自动唤醒宿主会话", async () => {
+  const fake = await startFakeOpenCode({ replyDelayMs: 1500 })
+  const miyu = await startFakeMiyu()
+  const client = await openClient(fake, miyu)
+  const host = await openHostClient(fake, miyu)
+  try {
+    const out = await call(client, "okashi_delegate", {
+      message: "小决策异步测试",
+      directory: "E:/fake/project",
+      supervisor_session: "01a2a37d-test",
+      wait_seconds: 0,
+    })
+    const id = out.match(taskID)[0]
+
+    const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task: id })
+    assert.match(asked, /不阻塞当前会话/)
+    const qid = asked.match(/q_[0-9a-f]{8}/)[0]
+    assert.equal(miyu.messages.length, 1)
+    assert.equal(miyu.messages[0].session, "01a2a37d-test")
+    assert.match(miyu.messages[0].text, /要不要动 X？/)
+    assert.match(miyu.messages[0].text, /okashi_answer/)
+
+    const answered = await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
+    assert.match(answered, /已自动唤醒 host/)
+    const [session] = [...fake.sessions.values()]
+    assert.equal(session.prompts.length, 2)
+    assert.match(session.prompts[1], /先别动 X/)
+  } finally {
+    await host.close()
+    await client.close()
+    await miyu.close()
     await fake.close()
   }
 })
