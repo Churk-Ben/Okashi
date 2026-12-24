@@ -90,7 +90,7 @@ function workerReply(worker: Worker, since: number): string | undefined {
 }
 
 /** 轮询磁盘上的力工记录，直到这一轮有回话、失败或超时。 */
-async function waitForSol(workerID: string, since: number, timeoutMs: number): Promise<DispatchResult> {
+async function waitForWorker(workerID: string, since: number, timeoutMs: number): Promise<DispatchResult> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     const worker = await loadWorker(workerID)
@@ -127,7 +127,7 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   await saveWorker(worker)
 
   startTurn(worker, prompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
-  return waitForSol(
+  return waitForWorker(
     worker.id,
     sentAt,
     clampWait(input.waitSeconds, workerConfig.dispatch_wait_seconds, workerConfig.max_wait_seconds) * 1000,
@@ -143,7 +143,7 @@ export async function waitWorker(workerID: string, waitSeconds?: number): Promis
   if (known !== undefined) return { worker, reply: known, stillRunning: false }
   if (worker.status === "failed") throw new Error(`worker 这轮失败了：${worker.error ?? "未知错误"}`)
   const workerConfig = (await loadConfig()).worker_agent
-  return waitForSol(
+  return waitForWorker(
     workerID,
     since,
     clampWait(waitSeconds, workerConfig.wait_seconds, workerConfig.max_wait_seconds) * 1000,

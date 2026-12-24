@@ -5,9 +5,9 @@ import { OpenCode, latestReply } from "./opencode.js"
 import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
 
 export interface DelegateInput {
-  /** 要转给 Astra 的话：现象、目标、限制、授权范围。 */
+  /** 要转给 host 的话：现象、目标、限制、授权范围。 */
   message: string
-  /** 新任务时必填：Astra 在哪个项目目录里干活。 */
+  /** 新任务时必填：host 在哪个项目目录里干活。 */
   directory?: string
   /** 接着已有的任务说。 */
   task?: string
@@ -57,7 +57,7 @@ async function waitForReply(
     if (question) return { question }
     const remaining = deadline - Date.now()
     try {
-      // 长轮询拿短一点，隔一会儿就看一眼 Astra 是不是半路来问问题了。
+      // 长轮询拿短一点，隔一会儿就看一眼 host 是不是半路来问问题了。
       await oc.waitIdle(task.sessionID, Math.min(remaining, 1000))
     } catch (error) {
       if (isTimeout(error)) continue
