@@ -37,5 +37,10 @@
 
 - `pnpm typecheck`、`pnpm build`、`pnpm test`（10 个用例）通过；新增用例用假 Miyu 和假 OpenCode 覆盖事件驱动转达、汇报唤醒门户、提问与答复双向触发。
 - `pnpm exec prettier --check` 对本次改动文件通过；校验 `config.example.toml` 中宿主和力工初始提示词与内置默认值一致（忽略 CRLF）。
-- 对已安装的 Miyu 2026.12.5 核心做了只读握手验证：通过本机令牌 `hello` 成功（protocol 1），`session.list` 返回正常；未向真实会话发送测试 trigger。OpenCode 会话忙时行为按本机源码核对：`POST /api/session/:id/prompt` 入队后立即返回，默认 `delivery: "steer"`，可在下一步看到补充。
-- 未做：真实模型链路的端到端验收（按约定不调用真实模型）；Miyu 平台私聊会话里的静默投递尚未在真实 QQ 会话验证。
+- 对已安装的 Miyu 2026.12.5 核心做了只读握手验证：通过本机令牌 `hello` 成功（protocol 1），`session.list` 返回正常。OpenCode 会话忙时行为按本机源码核对：`POST /api/session/:id/prompt` 入队后立即返回，默认 `delivery: "steer"`，可在下一步看到补充。
+- 真实链路验收（隔离 `OKASHI_HOME` / `OKASHI_CONFIG`、独立的本地 Miyu 会话和临时 OpenCode 会话；临时把 Miyu `mcp.okashi` 与 OpenCode `okashi` 指向本分支本地构建，测完按备份恢复并核对哈希一致，测试会话已删除）：
+  - 门户 `okashi_delegate` 默认不等直接返回，Miyu 核心日志记录调用耗时 311ms / 58ms / 10ms，返回文案包含“不阻塞当前会话”；宿主 `supervisor_report` 后门户空闲会话收到 `from=okashi` 的 harness 消息并自动开启下一轮回复。
+  - 宿主运行中收到门户补充：OpenCode 宿主会话在等待 shell 关卡时收到第二条 `okashi_delegate` 补充消息“蓝鲸-7”，下一轮 `supervisor_report` 原样带回该口令。
+  - 门户运行中收到宿主汇报：门户正在 shell 关卡等待时 harness 汇报在 `turn.ended` 前到达，下一次模型调用看到并在同一轮回复中确认了汇报内容。
+  - 旧工具兼容：显式 `wait_seconds: 15` 的 `okashi_delegate` 同步带回宿主回话（实际约 2.1s），`okashi_wait` 直接返回同一回话；`supervisor_ask` 默认不阻塞并唤醒门户，`okashi_answer` 自动唤醒宿主，宿主再用 `supervisor_report` 回报，整条问答链走通。
+- 未做：Miyu 平台私聊（QQ / Telegram）会话里的静默投递未在真实聊天会话验证，仅保留 trigger 文案提示使用平台 `skip_reply`。
