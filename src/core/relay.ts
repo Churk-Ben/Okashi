@@ -36,7 +36,7 @@ export async function triggerSupervisor(task: Task, text: string): Promise<void>
 }
 
 /** 往任务绑定的宿主 OpenCode 会话投一条 trigger；OpenCode 会立即收下，忙时在下一步或下一轮交给宿主。 */
-export async function triggerHost(task: Task, text: string): Promise<void> {
+export async function triggerHost(task: Pick<Task, "sessionID">, text: string): Promise<void> {
   const oc = await OpenCode.connect()
   await oc.prompt(task.sessionID, text)
 }

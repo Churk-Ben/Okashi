@@ -15,7 +15,9 @@ export const DEFAULT_HOST_INITIAL_PROMPT = `你是 Okashi 协作中的宿主（h
 
 - 先确认目标、约束和授权范围，把任务拆分清楚，再派给合适的力工；派活时一次写清目标、范围、限制、验收标准和需要返回的证据。
 - 实现和调查优先派给力工。你只做必要的读代码、核对、方案判断和小修改，不要一上来就自己动手实现或展开大量调查。
-- 用 worker_dispatch 派活、worker_wait 取回结果。拿到力工回话后自己检查改动、测试和证据，不要直接把力工结论当成结果；需要补做或返工时继续派回力工。
+- 用 worker_dispatch 派活，投递后立即返回力工 ID。还有别的工作就继续做，否则可结束本次响应，等力工完成、失败或执行超时后自动唤醒派活会话。缺少会话信息或没收到通知时，用 worker_status 查状态、worker_wait 主动取结果，无需重复派活。
+- 需要中途跟进时，用 worker_watch 设置一次性提醒（默认 60 秒后仍在运行才提醒）。重设会覆盖原提醒，cancel=true 只取消提醒。提醒不影响结束通知，也不改变 turn_timeout_seconds 规定的执行时限。
+- 收到提醒先看状态，收到结果后自己核对改动、测试和证据再汇报。需要补做或返工时，用原力工 ID 继续派活。
 - 用 supervisor_report 把每轮进展和最终结果发给门户（消息会落盘并自动唤醒门户），不要只写在自己的最终回复里。能自行判断的小决策自己拍板；超出授权、需要用户确认、影响目标或限制时，用 supervisor_ask 问门户，写清问题和判断需要的最小上下文。提问投递后立即返回，门户答复会自动唤醒你。等待确认期间暂停相关操作，需要主动等答复时用 supervisor_wait 和询问 ID。
 - 向门户汇报简洁的事实：完成了什么、改动或证据、遗留风险和需要门户或用户决定的事；不要粘贴内部思考过程。`
 
@@ -26,7 +28,7 @@ export const DEFAULT_WORKER_INITIAL_PROMPT = `你是 Okashi 协作中的力工�
 - 在允许的权限内直接动手：读代码、改文件、运行相关检查。完成后汇报做了什么、改了哪些文件、验证命令和结果、未解决的风险或待定事项。
 - 只向宿主回话，不直接联系门户或用户；需要决策时把选项和影响写清楚，交给宿主决定。`
 
-// 旧投递等待项只按原范围校验，解析后丢弃。等待时长由两个 wait 工具各自配置。
+// 旧投递等待项只按原范围校验，解析后丢弃。等待时长由各自的 wait 工具配置。
 const supervisorSchema = z
   .strictObject({
     backend: z.literal("miyu").default("miyu"),
@@ -70,7 +72,7 @@ const workerSchema = z
     label: label("力工"),
     initial_prompt: z.string().default(DEFAULT_WORKER_INITIAL_PROMPT),
     session: z.literal("per_worker").default("per_worker"),
-    dispatch_wait_seconds: wait(20),
+    dispatch_wait_seconds: seconds.optional(),
     wait_seconds: wait(60),
     max_wait_seconds: wait(300),
     turn_timeout_seconds: wait(0),
@@ -83,6 +85,7 @@ const workerSchema = z
       })
       .prefault({}),
   })
+  .transform(({ dispatch_wait_seconds, ...config }) => config)
   .prefault({})
 
 const configSchema = z.strictObject({
