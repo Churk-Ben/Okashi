@@ -1,9 +1,10 @@
 /** 本地记录：任务（supervisor ↔ host）和力工（host ↔ worker），各存一类 JSON 文件。 */
 
 import { randomBytes } from "node:crypto"
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
@@ -24,7 +25,7 @@ export interface Task {
   sessionID: string
   /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
   supervisorSession?: string
-  /** supervisor 正在同步等这个任务的转达/回话时记下开始时间；这时 host 的汇报和提问由等待那边直接带回。 */
+  /** okashi_wait 开始等待的时间；这时 host 的汇报和提问由等待方直接带回。 */
   waitingSince?: number
   status: TaskStatus
   createdAt: number
@@ -48,6 +49,8 @@ export interface Worker {
   directory: string
   /** Codex thread ID；第一轮跑完后才有。 */
   threadID?: string
+  /** 仅绑定最近一次派活的宿主会话，续派时重新取值。 */
+  opencodeSession?: string
   /** 创建时的权限快照；旧记录没有就按当前配置。 */
   settings?: WorkerSettings
   status: WorkerStatus
@@ -69,8 +72,6 @@ export interface Question {
   status: QuestionStatus
   answer?: string
   error?: string
-  /** host 正在 supervisor_ask 里同步等答复时记下截止时间；这时答复由等待那边直接返回，不再重复投 trigger。 */
-  waitingUntil?: number
   createdAt: number
   updatedAt: number
   turns: Turn[]
@@ -119,9 +120,25 @@ async function saveRecord<T extends Stamped>(collection: Collection, record: T):
   await mkdir(dir, { recursive: true })
   const path = recordPath(collection, record.id)
   const tmp = `${path}.tmp`
+  await writeFile(tmp, serialize(record), "utf8")
+  await replaceRecord(collection, tmp, path)
+}
+
+function serialize(record: Stamped): string {
   record.updatedAt = Date.now()
-  await writeFile(tmp, JSON.stringify(record, null, 2) + "\n", "utf8")
-  await rename(tmp, path)
+  return JSON.stringify(record, null, 2) + "\n"
+}
+
+async function replaceRecord(collection: Collection, tmp: string, path: string): Promise<void> {
+  try {
+    await rename(tmp, path)
+  } catch (error) {
+    // Windows 下轮询读取可能短暂占用目标文件，只重试一次替换。
+    if (collection === "tasks" || process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM")
+      throw error
+    await sleep(10)
+    await rename(tmp, path)
+  }
 }
 
 async function listRecords<T>(collection: Collection): Promise<T[]> {
@@ -166,6 +183,29 @@ export function newWorker(directory: string, title: string): Worker {
 export const loadWorker = (id: string) => loadRecord<Worker>("workers", id)
 export const saveWorker = (worker: Worker) => saveRecord("workers", worker)
 export const listWorkers = () => listRecords<Worker>("workers")
+
+/** 续派时跨进程互斥，持锁核对轮次，避免两次读取同一终态后重复启动 Codex。 */
+export async function claimWorkerTurn(worker: Worker): Promise<void> {
+  const path = recordPath("workers", worker.id)
+  const lock = path + ".dispatch"
+  try {
+    await writeFile(lock, serialize(worker), { flag: "wx" })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST")
+      throw new Error(`力工 ${worker.id} 正在派活，请用 worker_status 核对`)
+    throw error
+  }
+  try {
+    const previous = await loadWorker(worker.id)
+    if (!previous || previous.status === "running" || previous.turns.length !== worker.turns.length - 1) {
+      throw new Error(`力工 ${worker.id} 的轮次已变化，请用 worker_status 核对`)
+    }
+    await replaceRecord("workers", lock, path)
+  } catch (error) {
+    await unlink(lock)
+    throw error
+  }
+}
 
 export function newQuestion(taskID: string, supervisorSession: string, question: string): Question {
   const at = now()

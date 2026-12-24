@@ -43,10 +43,9 @@ server.registerTool(
   {
     title: "转给 host",
     description:
-      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，运行在 OpenCode 里）。消息落盘后会直接往 host 会话投 trigger，" +
-      "不阻塞当前会话；host 汇报或提问时 Okashi 会自动往门户会话投 trigger 唤醒你。" +
+      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，运行在 OpenCode 里）。消息落盘并投递后立即返回任务 ID，不等回话。" +
+      "需要主动等待回话或提问时，用任务 ID 调 okashi_wait。" +
       "新任务要给 directory（host 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
-      "默认不等（wait_seconds 默认 0）；显式传正数才同步等，也可以用 okashi_wait 查看。" +
       "调用时带上 supervisor_session（当前会话 ID），任务会记下 supervisor 父会话，host 汇报和提问才能投递回来。",
     inputSchema: {
       message: z.string().describe("要转给 host 的话：原意、限制、授权范围，不要混进你自己的建议"),
@@ -59,10 +58,9 @@ server.registerTool(
         .describe(
           '发这条转达的 supervisor 会话 ID（环境里的 <session id="…">）；记进任务，host 问小决策时回到这个会话',
         ),
-      wait_seconds: z.number().optional().describe("这次最多同步等多少秒；默认 0 发完就回，最多 300"),
     },
   },
-  async ({ message, directory, task, title, supervisor_session, wait_seconds }) => {
+  async ({ message, directory, task, title, supervisor_session }) => {
     try {
       const result = await delegate({
         message,
@@ -70,7 +68,6 @@ server.registerTool(
         task,
         title,
         supervisorSession: supervisor_session,
-        waitSeconds: wait_seconds,
       })
       return text(render(result, (await loadConfig()).host_agent.label))
     } catch (error) {
@@ -84,10 +81,9 @@ server.registerTool(
   {
     title: "回答 host 的提问",
     description:
-      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger；" +
-      "host 正同步等这个询问时由那边直接收到，不重复投。",
+      "回答 host 在任务中途通过 supervisor_ask 提的小决策：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger。",
     inputSchema: {
-      question: z.string().describe("询问 id（okashi_delegate / okashi_wait / 自动唤醒消息里返回的 q_ 开头那个）"),
+      question: z.string().describe("询问 id（okashi_wait 或自动唤醒消息里返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),
     },
   },
@@ -99,8 +95,6 @@ server.registerTool(
         lines.push(`但自动唤醒 host 没成功：${triggerError}。答复已落盘，host 可以用 supervisor_wait 取回。`)
       } else if (triggered) {
         lines.push("已自动唤醒 host 会话。")
-      } else {
-        lines.push("host 正在等这个询问，会直接收到答复。")
       }
       return text(lines.join("\n"))
     } catch (error) {

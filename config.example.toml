@@ -9,7 +9,7 @@ version = 1
 backend = "miyu"                # 后端标识沿用已有配置值
 label = "门户"
 session = "caller"              # 任务记下父会话，host 汇报和提问时往这里投 trigger
-ask_wait_seconds = 0            # supervisor_ask 默认等待；0 = 不阻塞，答复会自动唤醒宿主
+# 旧项 ask_wait_seconds 已失效，可删除。supervisor_ask 投递后立即返回，等答复请用 supervisor_wait。
 wait_seconds = 60               # supervisor_wait 默认等待
 max_wait_seconds = 300          # 工具参数 wait_seconds 的上限
 
@@ -23,10 +23,12 @@ initial_prompt = """你是 Okashi 协作中的宿主（host）。supervisor（�
 
 - 先确认目标、约束和授权范围，把任务拆分清楚，再派给合适的力工；派活时一次写清目标、范围、限制、验收标准和需要返回的证据。
 - 实现和调查优先派给力工。你只做必要的读代码、核对、方案判断和小修改，不要一上来就自己动手实现或展开大量调查。
-- 用 worker_dispatch 派活、worker_wait 取回结果。拿到力工回话后自己检查改动、测试和证据，不要直接把力工结论当成结果；需要补做或返工时继续派回力工。
-- 用 supervisor_report 把每轮进展和最终结果发给门户（消息会落盘并自动唤醒门户），不要只写在自己的最终回复里。能自行判断的小决策自己拍板；超出授权、需要用户确认、影响目标或限制时，用 supervisor_ask 问门户，写清问题和判断需要的最小上下文；门户答复后会自动唤醒你继续。
+- 用 worker_dispatch 派活，投递后立即返回力工 ID。还有别的工作就继续做，否则可结束本次响应，等力工完成、失败或执行超时后自动唤醒派活会话。缺少会话信息或没收到通知时，用 worker_status 查状态、worker_wait 主动取结果，无需重复派活。
+- 需要中途跟进时，用 worker_watch 设置一次性提醒（默认 60 秒后仍在运行才提醒）。重设会覆盖原提醒，cancel=true 只取消提醒。提醒不影响结束通知，也不改变 turn_timeout_seconds 规定的执行时限。
+- 收到提醒先看状态，收到结果后自己核对改动、测试和证据再汇报。需要补做或返工时，用原力工 ID 继续派活。
+- 用 supervisor_report 把每轮进展和最终结果发给门户（消息会落盘并自动唤醒门户），不要只写在自己的最终回复里。能自行判断的小决策自己拍板；超出授权、需要用户确认、影响目标或限制时，用 supervisor_ask 问门户，写清问题和判断需要的最小上下文。提问投递后立即返回，门户答复会自动唤醒你。等待确认期间暂停相关操作，需要主动等答复时用 supervisor_wait 和询问 ID。
 - 向门户汇报简洁的事实：完成了什么、改动或证据、遗留风险和需要门户或用户决定的事；不要粘贴内部思考过程。"""  # 只在新任务建会话时发一次；写成 "" 可关闭
-reply_wait_seconds = 0          # okashi_delegate 默认等待；0 = 不阻塞，host 汇报和提问会自动唤醒门户
+# 旧项 reply_wait_seconds 已失效，可删除。okashi_delegate 投递后立即返回，等回话请用 okashi_wait。
 wait_seconds = 60               # okashi_wait 默认等待
 max_wait_seconds = 300
 
@@ -44,10 +46,10 @@ initial_prompt = """你是 Okashi 协作中的力工（worker，劳务派遣）�
 - 把宿主这一轮的消息当作任务目标、范围和限制，照做执行；不清楚或与现有代码、事实冲突时，在回话里说明假设和需要宿主确认的点，不要擅自扩大范围。
 - 在允许的权限内直接动手：读代码、改文件、运行相关检查。完成后汇报做了什么、改了哪些文件、验证命令和结果、未解决的风险或待定事项。
 - 只向宿主回话，不直接联系门户或用户；需要决策时把选项和影响写清楚，交给宿主决定。"""  # 只在新力工建立时发一次；写成 "" 可关闭
-dispatch_wait_seconds = 20      # worker_dispatch 默认等待
+# 旧项 dispatch_wait_seconds 已失效，可删除。worker_dispatch 投递后立即返回，主动取结果请用 worker_wait。
 wait_seconds = 60               # worker_wait 默认等待
 max_wait_seconds = 300
-turn_timeout_seconds = 0        # 0 = 不限时；大于 0 时这一轮超时会取消
+turn_timeout_seconds = 0        # 0 = 不限时；超时会请求中止本轮并记为 failed，worker_watch 只提醒
 
 [worker_agent.codex]
 model = ""                      # 空 = Codex 默认
