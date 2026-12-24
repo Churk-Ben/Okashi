@@ -20,15 +20,15 @@ Okashi 只补连接：模型、权限和会话仍由 Miyu、OpenCode、Codex CLI
 包已经发到 npm（名字 `okashi`），MCP 客户端可以直接用 npx 拉起，不用本地克隆和构建：
 
 ```bash
-npx -y okashi supervisor-mcp   # 给 supervisor（现在是 Miyu）用的 MCP 服务
-npx -y okashi host-mcp         # 给 host（现在是 OpenCode）用的 MCP 服务
+npx -y @churk_ben/okashi supervisor-mcp   # 给 supervisor（现在是 Miyu）用的 MCP 服务
+npx -y @churk_ben/okashi host-mcp         # 给 host（现在是 OpenCode）用的 MCP 服务
 ```
 
 在 Miyu 的 `~/.miyu/etc/config.toml` 里：
 
 ```toml
 [mcp.okashi]
-command = ["npx", "-y", "okashi", "supervisor-mcp"]
+command = ["npx", "-y", "@churk_ben/okashi", "supervisor-mcp"]
 venues = ["local", "private"]
 clicall = false
 ```
@@ -36,7 +36,7 @@ clicall = false
 在 OpenCode 的 `opencode.jsonc` 里：
 
 ```jsonc
-"mcp": { "servers": { "okashi": { "type": "local", "command": ["npx", "-y", "okashi", "host-mcp"] } } }
+"mcp": { "servers": { "okashi": { "type": "local", "command": ["npx", "-y", "@churk_ben/okashi", "host-mcp"] } } }
 ```
 
 配置和记录仍然放在 `~/.okashi`（`OKASHI_HOME` 可改），不随包走。
