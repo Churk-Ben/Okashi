@@ -40,7 +40,7 @@ server.registerTool(
   {
     title: "转给 host",
     description:
-      "把用户的现象、目标、限制和授权范围转给 host（督工智能体，现在是 OpenCode 里的 Astra），并尽量带回它的回话。" +
+      "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，现在是 OpenCode 里的 Astra），并尽量带回它的回话。" +
       "新任务要给 directory（host 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
       "默认最多等 20 秒，host 没回就返回「还在跑」，之后用 okashi_wait 继续等。" +
       "调用时带上 supervisor_session（当前会话 ID），任务会记下 supervisor 父会话，host 需要问你小决策时才能投递回来。",

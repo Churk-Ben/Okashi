@@ -4,7 +4,7 @@
 
 version = 1
 
-# 代理智能体：负责转达和表态（现在绑定 Miyu）
+# 督工智能体（supervisor）：负责转达和表态（现在绑定 Miyu）
 [supervisor_agent]
 backend = "miyu"
 label = "Miyu"
@@ -13,7 +13,7 @@ ask_wait_seconds = 60           # supervisor_ask 默认等待
 wait_seconds = 60               # supervisor_wait 默认等待
 max_wait_seconds = 300          # 工具参数 wait_seconds 的上限
 
-# 督工智能体：拆活、派活、验收（现在绑定 OpenCode 里的 Astra）
+# 宿主智能体（host）：拆活、派活、验收（现在绑定 OpenCode 里的 Astra）
 [host_agent]
 backend = "opencode"
 label = "Astra"
@@ -27,7 +27,7 @@ max_wait_seconds = 300
 agent = ""                      # 空 = 跟随 OpenCode 默认
 model = ""                      # "provider/model" 或 "provider/model#variant"；空 = 跟随 OpenCode 配置
 
-# 劳务派遣：按督工的指令干活（现在绑定 Codex CLI 里的 Sol）
+# 劳务派遣（worker）：按宿主的指令干活（现在绑定 Codex CLI 里的 Sol）
 [worker_agent]
 backend = "codex"
 label = "Sol"

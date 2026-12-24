@@ -2,7 +2,7 @@
 
 Okashi 用少量胶水代码连接个人助手 Miyu、OpenCode 和 Codex CLI，让日常对话和开发现场能接着处理同一个任务。
 
-三个角色按流程固定为 **supervisor**（代理）、**host**（督工）和 **worker**（劳务派遣）。默认分别绑定 Miyu、OpenCode 里的 Astra 和 Codex CLI 里的 Sol；标签、等待时间和权限都可以在配置里改。
+三个角色按流程固定为 **supervisor**（督工，负责向人协调）、**host**（宿主，负责向代理协调）和 **worker**（劳务派遣）。默认分别绑定 Miyu、OpenCode 里的 Astra 和 Codex CLI 里的 Sol；标签、等待时间和权限都可以在配置里改。
 
 ## 现在是什么状态
 
