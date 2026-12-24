@@ -34,9 +34,10 @@ server.registerTool(
   {
     title: "派活给 worker",
     description:
-      "把一块活派给 worker（劳务派遣，运行在 Codex CLI 里）：调查、实现、验证或审查。worker 在 directory 里干活，" +
-      "默认可以改该目录里的文件、跑命令，但不会等人审批。新力工要给 directory；接着同一个力工干就带上 worker。" +
-      "默认最多等 20 秒，没干完就返回「还在干」，之后用 worker_wait 继续等。等你拿到回话要自己核对结果。",
+      "宿主的主要职责是理解目标、拆解任务、派活给力工、核对结果和向门户汇报；调查和实现优先派给 worker（劳务派遣，运行在 Codex CLI 里），" +
+      "不要一上来自己全干。worker 在 directory 里干活：调查、实现、验证或审查；默认可以改该目录里的文件、跑命令，但不会等人审批。" +
+      "新力工要给 directory；接着同一个力工干就带上 worker。默认最多等 20 秒，没干完就返回「还在干」，之后用 worker_wait 继续等。" +
+      "拿到回话后要自己核对改动、测试和证据再向门户汇报。",
     inputSchema: {
       prompt: z.string().describe("派给 worker 的活：目标、范围、限制，一次说清楚"),
       directory: z.string().optional().describe("新力工必填：worker 干活的项目目录"),
@@ -59,7 +60,9 @@ server.registerTool(
   "worker_wait",
   {
     title: "等 worker 干完",
-    description: "等某个力工这一轮的回话，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。",
+    description:
+      "等某个力工这一轮的回话，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回。" +
+      "取回结果后由宿主核对改动、测试和证据，再向门户汇报。",
     inputSchema: {
       worker: z.string().describe("力工 ID"),
       wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),

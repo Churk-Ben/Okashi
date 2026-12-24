@@ -6,7 +6,8 @@
 
 ## 变更
 
-- `src/core/config.ts`：`host_agent` 和 `worker_agent` 新增 `initial_prompt` 字段，各带一份按角色表述的内置默认值（使用 supervisor/host/worker 和门户/宿主/力工，不写死具体智能体名称），说明协作方式、职责、汇报和提问边界。配置里写字符串可覆盖，写 `""`（或只留空白）可关闭；未知键和类型校验沿用原有严格规则。
+- `src/core/config.ts`：`host_agent` 和 `worker_agent` 新增 `initial_prompt` 字段，各带一份按角色表述的内置默认值（使用 supervisor/host/worker 和门户/宿主/力工，不写死具体智能体名称），说明协作方式、职责、汇报和提问边界。宿主默认提示词明确其主要职责是理解目标、拆解任务、派给力工、核对结果和向门户汇报，除必要的读代码、核对、方案判断和小修改外，实现与调查优先派给力工，避免一上来自己全干。配置里写字符串可覆盖，写 `""`（或只留空白）可关闭；未知键和类型校验沿用原有严格规则。
+- `src/host-mcp.ts`：在 `worker_dispatch`、`worker_wait` 工具描述中强调宿主统筹、调查和实现优先派给力工、取回结果后自己核对再向门户汇报的分工。
 - `src/core/config.ts`：新增 `composePrompt`，仅在初始提示词非空时把它拼在第一句话前面。
 - `src/core/bridge.ts`：新任务创建 OpenCode 会话后，只在该会话的第一句话前附带初始提示词；续接已有任务不重复发送。任务记录的 `turns` 仍只写入 supervisor 原话，状态和最近转达/回话的呈现不变。
 - `src/core/worker.ts`：新力工（没有 Codex thread ID）建立线程后的第一轮附带初始提示词；已有线程续接不重复发送。力工记录的 `turns` 仍只写入宿主原话。
@@ -22,6 +23,6 @@
 
 ## 验证
 
-- `pnpm typecheck`、`pnpm build`、`pnpm test`（8 个用例）通过。
+- `pnpm typecheck`、`pnpm build`、`pnpm test`（8 个用例）通过，测试断言覆盖宿主默认提示词中的拆解、优先派给力工和不自己全干的要求。
 - 校验 `config.example.toml` 可被 `smol-toml` 解析，其中两个 `initial_prompt` 与内置默认值一致（忽略 Windows 检出的 CRLF 换行差异）。
 - 对改动的代码文件运行 Prettier 格式化并通过检查；全仓库 `pnpm format:check` 涉及未改动文件的 CRLF 检出，不纳入本变更。
