@@ -24,7 +24,7 @@ export interface Task {
   sessionID: string
   /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
   supervisorSession?: string
-  /** 有 supervisor 转达正在同步等这个任务时记下开始时间；host 才能用 supervisor_ask 直接问。 */
+  /** supervisor 正在同步等这个任务的转达/回话时记下开始时间；这时 host 的汇报和提问由等待那边直接带回。 */
   waitingSince?: number
   status: TaskStatus
   createdAt: number
@@ -69,6 +69,8 @@ export interface Question {
   status: QuestionStatus
   answer?: string
   error?: string
+  /** host 正在 supervisor_ask 里同步等答复时记下截止时间；这时答复由等待那边直接返回，不再重复投 trigger。 */
+  waitingUntil?: number
   createdAt: number
   updatedAt: number
   turns: Turn[]
