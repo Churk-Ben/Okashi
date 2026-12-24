@@ -15,8 +15,6 @@ export interface DelegateInput {
   title?: string
   /** 发这条转达的 supervisor 父会话 ID；host 汇报或提问时投回这里。 */
   supervisorSession?: string
-  /** 这次最多同步等多少秒；0 表示发完就返回（默认），显式传正数才同步等。最多 300。 */
-  waitSeconds?: number
 }
 
 export interface DelegateResult {
@@ -92,7 +90,6 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   if (!message) throw new Error("message 不能是空的")
 
   const oc = await OpenCode.connect()
-  const host = (await loadConfig()).host_agent
   let task: Task | undefined
   let firstPrompt = message
   if (input.task) {
@@ -104,46 +101,26 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)
     // 初始提示词只在新会话的第一句话前面带一次，不记进任务轮次。
-    firstPrompt = composePrompt(host.initial_prompt, message)
+    firstPrompt = composePrompt((await loadConfig()).host_agent.initial_prompt, message)
   }
   if (input.supervisorSession !== undefined && task.supervisorSession !== input.supervisorSession) {
     task.supervisorSession = input.supervisorSession
     await saveTask(task)
   }
 
-  const waitMs = clampWait(input.waitSeconds, host.reply_wait_seconds, host.max_wait_seconds) * 1000
-  const sentAt = Date.now()
-  task.turns.push({ role: "supervisor", text: message, at: sentAt })
+  task.turns.push({ role: "supervisor", text: message, at: Date.now() })
   task.status = "running"
-  task.waitingSince = waitMs > 0 ? sentAt : undefined
+  task.waitingSince = undefined
   await saveTask(task)
 
   try {
     await oc.prompt(task.sessionID, firstPrompt)
   } catch (error) {
     task.status = "failed"
-    task.waitingSince = undefined
     await saveTask(task)
     throw error
   }
-
-  if (waitMs <= 0) return { task, stillRunning: true }
-  try {
-    const { reply, question, recorded } = await waitForReply(oc, task, sentAt, waitMs)
-    if (question) return { task, question, stillRunning: true }
-    if (reply !== undefined) {
-      if (recorded) {
-        task = (await loadTask(task.id)) ?? task
-      } else {
-        await recordReply(task, reply)
-      }
-      return { task, reply, stillRunning: false }
-    }
-    return { task, stillRunning: true }
-  } finally {
-    task.waitingSince = undefined
-    await saveTask(task)
-  }
+  return { task, stillRunning: true }
 }
 
 /** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */

@@ -1,8 +1,17 @@
-/** 力工：host 通过它把活派给 worker（Codex CLI），再等回话。 */
+/** 力工：按轮派活、提醒和回传 Codex CLI 的执行结果。 */
 
 import { Codex, type ThreadOptions } from "@openai/codex-sdk"
 import { clampWait, composePrompt, loadConfig, type Config } from "./config.js"
-import { listWorkers, loadWorker, newWorker, saveWorker, type Worker, type WorkerSettings } from "./store.js"
+import { triggerHost } from "./relay.js"
+import {
+  claimWorkerTurn,
+  listWorkers,
+  loadWorker,
+  newWorker,
+  saveWorker,
+  type Worker,
+  type WorkerSettings,
+} from "./store.js"
 
 export interface DispatchInput {
   /** 派给 worker 的活：调查、实现、验证或审查，写清楚范围和限制。 */
@@ -13,8 +22,8 @@ export interface DispatchInput {
   worker?: string
   /** 新力工的标题；不填就从第一句话里截。 */
   title?: string
-  /** 这次最多同步等多少秒；0 表示派完就返回。默认 20，最多 300。 */
-  waitSeconds?: number
+  /** 本轮派活的宿主 OpenCode 会话。 */
+  opencodeSession?: string
 }
 
 export interface DispatchResult {
@@ -24,9 +33,6 @@ export interface DispatchResult {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-/** 本进程里正在跑的活；跨进程的状态以磁盘上的记录为准。 */
-const running = new Map<string, Promise<void>>()
 
 function summarize(text: string): string {
   const first = text.trim().split(/\r?\n/)[0] ?? ""
@@ -55,50 +61,108 @@ function threadOptions(worker: Worker, settings: WorkerSettings): ThreadOptions 
   }
 }
 
-function startTurn(worker: Worker, prompt: string, settings: WorkerSettings, timeoutSeconds: number): void {
+interface RunningTurn {
+  worker: Worker
+  startedAt: number
+  number: number
+  lastEvent?: { type: string; at: number }
+  reminder?: NodeJS.Timeout
+  saving?: Promise<void>
+}
+
+const running = new Map<string, RunningTurn>()
+
+function notify(turn: RunningTurn, message: string): void {
+  const { id, opencodeSession } = turn.worker
+  if (!opencodeSession) return
+  const text = `Okashi 力工 ${id} 第 ${turn.number} 轮（派活时间 ${turn.startedAt}，自动通知，请宿主核对）：\n${message}`
+  // 投递异常可能含服务端返回的敏感信息，只记录力工和轮次。
+  void triggerHost({ sessionID: opencodeSession }, text).catch(() => {
+    console.error(`力工 ${id} 第 ${turn.number} 轮通知投递失败`)
+  })
+}
+
+/** 只将事件类型和时间用于提醒。按 SDK run 的规则取最后一条助手消息。 */
+async function runCodex(turn: RunningTurn, prompt: string, settings: WorkerSettings, signal: AbortSignal) {
+  const { worker } = turn
   const codex = new Codex()
-  const promise = (async () => {
-    try {
-      const options = threadOptions(worker, settings)
-      const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
-      const turnOptions = timeoutSeconds > 0 ? { signal: AbortSignal.timeout(timeoutSeconds * 1000) } : {}
-      const turn = await thread.run(prompt, turnOptions)
-      if (thread.id) worker.threadID = thread.id
-      worker.turns.push({ role: "worker", text: turn.finalResponse.trim(), at: Date.now() })
-      worker.status = "done"
-    } catch (error) {
-      worker.error = (error as Error).message
-      worker.status = "failed"
-    }
-    await saveWorker(worker)
-  })()
-  running.set(worker.id, promise)
-  void promise.finally(() => running.delete(worker.id))
-}
-
-function lastHostAt(worker: Worker): number | undefined {
-  for (let i = worker.turns.length - 1; i >= 0; i--) {
-    if (worker.turns[i].role === "host") return worker.turns[i].at
+  const options = threadOptions(worker, settings)
+  const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
+  const { events } = await thread.runStreamed(prompt, { signal })
+  let reply = ""
+  for await (const event of events) {
+    signal.throwIfAborted()
+    const type = "item" in event ? `${event.type} (${event.item.type})` : event.type
+    turn.lastEvent = { type, at: Date.now() }
+    if (event.type === "thread.started") worker.threadID = event.thread_id
+    if (event.type === "turn.started") reply = ""
+    if (event.type === "item.completed" && event.item.type === "agent_message") reply = event.item.text
+    if (event.type === "turn.failed") throw new Error("Codex 执行失败")
   }
-  return undefined
+  // 最终回复也可能引用命令输出，过滤常见认证头和密钥。
+  return reply
+    .trim()
+    .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*["']?(?:Bearer|Basic)[ \t]+)[\w+/._~=-]+/gi, "$1[已隐藏]")
+    .replace(/\bBearer[ \t]+(?=[\w+/._~=-]*[\d_./+~-])[\w+/._~=-]{10,}/gi, "Bearer [已隐藏]")
+    .replace(/\bsk-[a-zA-Z0-9_-]{16,}/g, "[已隐藏密钥]")
+    .replace(
+      /(\b(?:api[_-]?key|access[_-]?token|password|secret|token)["']?[ \t]*[:=][ \t]*["']?)(?=[\w+/._~=-]*\d)[\w+/._~=-]{16,}/gi,
+      "$1[已隐藏]",
+    )
 }
 
-function workerReply(worker: Worker, since: number): string | undefined {
-  return worker.turns.find((turn) => turn.role === "worker" && turn.at >= since)?.text
-}
-
-/** 轮询磁盘上的力工记录，直到这一轮有回话、失败或超时。 */
-async function waitForWorker(workerID: string, since: number, timeoutMs: number): Promise<DispatchResult> {
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    const worker = await loadWorker(workerID)
-    if (!worker) throw new Error(`没有这个力工：${workerID}`)
-    const reply = workerReply(worker, since)
-    if (reply !== undefined) return { worker, reply, stillRunning: false }
-    if (worker.status === "failed") throw new Error(`worker 这轮失败了：${worker.error ?? "未知错误"}`)
-    if (Date.now() >= deadline) return { worker, stillRunning: true }
-    await sleep(Math.min(300, Math.max(1, deadline - Date.now())))
+async function execute(turn: RunningTurn, prompt: string, settings: WorkerSettings, timeoutSeconds: number) {
+  const worker = turn.worker
+  const controller = new AbortController()
+  let timer: NodeJS.Timeout | undefined
+  let message: string
+  try {
+    const run = runCodex(turn, prompt, settings, controller.signal)
+    const reply =
+      timeoutSeconds > 0
+        ? await Promise.race([
+            run,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                controller.abort()
+                reject(controller.signal.reason)
+              }, timeoutSeconds * 1000)
+            }),
+          ])
+        : await run
+    worker.turns.push({ role: "worker", text: reply, at: Date.now() })
+    worker.status = "done"
+    message = `已完成，请验收。力工回话：\n${reply}`
+  } catch {
+    // SDK 异常可能包含整段 stderr、命令或认证信息。
+    worker.error = controller.signal.aborted
+      ? `Codex 执行超时（${timeoutSeconds} 秒），已请求中止，请先核实执行结果`
+      : "Codex 执行失败，请核实执行结果"
+    worker.status = "failed"
+    message = worker.error
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(turn.reminder)
   }
+  turn.saving = saveWorker(worker).catch(() => {
+    message = `警告：终态保存失败，磁盘可能仍显示运行中，请核对后再处理。\n${message}`
+    console.error(`力工 ${worker.id} 第 ${turn.number} 轮终态保存失败`)
+  })
+  await turn.saving
+  if (running.get(worker.id) === turn) running.delete(worker.id)
+  notify(turn, message)
+}
+
+function result(worker: Worker): DispatchResult {
+  const last = worker.turns.at(-1)
+  const reply = worker.status === "done" && last?.role === "worker" ? last.text : undefined
+  return { worker, reply, stillRunning: worker.status === "running" }
+}
+
+async function requireWorker(id: string): Promise<Worker> {
+  const worker = await loadWorker(id)
+  if (!worker) throw new Error(`没有这个力工：${id}`)
+  return worker
 }
 
 export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
@@ -106,11 +170,9 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   if (!prompt) throw new Error("prompt 不能是空的")
   const config = await loadConfig()
   const workerConfig = config.worker_agent
-
-  let worker: Worker | undefined
+  let worker: Worker
   if (input.worker) {
-    worker = await loadWorker(input.worker)
-    if (!worker) throw new Error(`没有这个力工：${input.worker}`)
+    worker = await requireWorker(input.worker)
     if (worker.status === "running") throw new Error(`力工 ${worker.id} 还在干活，等它这一轮结束再派`)
   } else {
     if (!input.directory) throw new Error("新力工需要 directory：worker（劳务派遣）在哪个项目目录干活")
@@ -119,35 +181,83 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   }
   // 初始提示词只在新线程的第一句话前面带一次，不记进力工轮次。
   const firstPrompt = worker.threadID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
-
-  const sentAt = Date.now()
-  worker.turns.push({ role: "host", text: prompt, at: sentAt })
+  const startedAt = Date.now()
+  worker.turns.push({ role: "host", text: prompt, at: startedAt })
+  worker.opencodeSession = input.opencodeSession?.trim() || undefined
   worker.status = "running"
   worker.error = undefined
-  await saveWorker(worker)
+  if (input.worker) await claimWorkerTurn(worker)
+  else await saveWorker(worker)
 
-  startTurn(worker, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
-  return waitForWorker(
-    worker.id,
-    sentAt,
-    clampWait(input.waitSeconds, workerConfig.dispatch_wait_seconds, workerConfig.max_wait_seconds) * 1000,
+  // 返回独立的派活快照，后台终态写入不能改变已经交付的结果。
+  const turn: RunningTurn = {
+    worker,
+    startedAt,
+    number: worker.turns.filter((t) => t.role === "host").length,
+  }
+  running.set(worker.id, turn)
+  void execute(turn, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds).catch(
+    () => {
+      console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
+    },
   )
+  return result(structuredClone(worker))
 }
 
-/** 继续等某个力工这一轮的回话。 */
+/** 只在本轮所属进程设置一次性提醒。取消提醒不影响执行和终态通知。 */
+export async function watchWorker(input: {
+  worker: string
+  opencodeSession?: string
+  afterSeconds?: number
+  cancel?: boolean
+}): Promise<DispatchResult> {
+  if (input.cancel !== undefined && input.afterSeconds !== undefined)
+    throw new Error("cancel 和 after_seconds 不能同时传")
+  const seconds = input.afterSeconds ?? 60
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400)
+    throw new Error("after_seconds 必须是 1 到 86400 的整数")
+  const session = input.opencodeSession?.trim()
+  // 同进程按调用顺序修改计时器，不让异步读取把取消和重设颠倒。
+  const turn = running.get(input.worker)
+  const worker = turn?.worker ?? (await requireWorker(input.worker))
+  if (!session || session !== worker.opencodeSession)
+    throw new Error("缺少本轮派活会话或会话不匹配，请用 worker_wait 或 worker_status 核对")
+  if (turn?.saving) await turn.saving
+  if (worker.status !== "running") return result(structuredClone(worker))
+  if (!turn) throw new Error("本进程没有这一轮执行，请用 worker_wait 或 worker_status 核对")
+  clearTimeout(turn.reminder)
+  turn.reminder = undefined
+  if (!input.cancel) {
+    turn.reminder = setTimeout(() => {
+      turn.reminder = undefined
+      const now = Date.now()
+      const last = turn.lastEvent
+      const progress = last ? `最近事件 ${last.type}（${new Date(last.at).toISOString()}）` : "尚未收到 Codex 事件"
+      notify(
+        turn,
+        `仍在执行，已过 ${Math.floor((now - turn.startedAt) / 1000)} 秒，${progress}。本次提醒已结束，执行结束后仍会通知。`,
+      )
+    }, seconds * 1000)
+  }
+  return result(structuredClone(worker))
+}
+
+/** 主动等待只跟踪调用时的轮次，避免把续派的结果当作本轮回话。 */
 export async function waitWorker(workerID: string, waitSeconds?: number): Promise<DispatchResult> {
-  const worker = await loadWorker(workerID)
-  if (!worker) throw new Error(`没有这个力工：${workerID}`)
-  const since = lastHostAt(worker) ?? worker.createdAt
-  const known = workerReply(worker, since)
-  if (known !== undefined) return { worker, reply: known, stillRunning: false }
+  let worker = await requireWorker(workerID)
+  if (worker.status === "running") {
+    const config = (await loadConfig()).worker_agent
+    const deadline = Date.now() + clampWait(waitSeconds, config.wait_seconds, config.max_wait_seconds) * 1000
+    const index = worker.turns.length - 1
+    while (worker.status === "running" && Date.now() < deadline) {
+      await sleep(Math.min(300, Math.max(1, deadline - Date.now())))
+      worker = await requireWorker(workerID)
+      if (worker.turns.findLastIndex((t) => t.role === "host") !== index)
+        throw new Error("力工已续派，请用 worker_status 核对当前轮次")
+    }
+  }
   if (worker.status === "failed") throw new Error(`worker 这轮失败了：${worker.error ?? "未知错误"}`)
-  const workerConfig = (await loadConfig()).worker_agent
-  return waitForWorker(
-    workerID,
-    since,
-    clampWait(waitSeconds, workerConfig.wait_seconds, workerConfig.max_wait_seconds) * 1000,
-  )
+  return result(worker)
 }
 
 export interface WorkerView {

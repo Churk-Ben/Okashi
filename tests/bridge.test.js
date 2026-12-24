@@ -1,9 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readdir, readFile } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { dirname } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeMiyu } from "./helpers/fake-miyu.js"
@@ -12,13 +11,17 @@ import { startFakeOpenCode } from "./helpers/fake-opencode.js"
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
 
-async function openClient(fake, miyu) {
-  const env = { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile }
-  if (miyu) env.MIYU_HOME = miyu.home
+async function openClient(fake, miyu, service = "supervisor-mcp") {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [cliEntry, "supervisor-mcp"],
-    env,
+    args: [cliEntry, service],
+    env: {
+      ...process.env,
+      OKASHI_HOME: fake.home,
+      OKASHI_CONFIG: join(fake.home, "config.toml"),
+      OKASHI_OC_SERVICE: fake.serviceFile,
+      MIYU_HOME: miyu?.home ?? join(fake.home, "missing-miyu"),
+    },
     stderr: "inherit",
   })
   const client = new Client({ name: "okashi-test", version: "0.0.0" })
@@ -26,18 +29,8 @@ async function openClient(fake, miyu) {
   return client
 }
 
-async function openHostClient(fake, miyu) {
-  const env = { ...process.env, OKASHI_HOME: fake.home, OKASHI_OC_SERVICE: fake.serviceFile }
-  if (miyu) env.MIYU_HOME = miyu.home
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [cliEntry, "host-mcp"],
-    env,
-    stderr: "inherit",
-  })
-  const client = new Client({ name: "okashi-test", version: "0.0.0" })
-  await client.connect(transport)
-  return client
+async function taskRecord(fake, id) {
+  return JSON.parse(await readFile(join(fake.home, "tasks", id + ".json"), "utf8"))
 }
 
 async function call(client, name, args) {
@@ -47,18 +40,18 @@ async function call(client, name, args) {
   return out
 }
 
-test("新任务：转达后收到 host 的回话，并记进任务", async () => {
+test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 40 })
   const client = await openClient(fake)
   try {
     const out = await call(client, "okashi_delegate", {
       message: "最近启动好像慢了，先看看，别改代码。",
       directory: "E:/fake/project",
-      wait_seconds: 5,
     })
-    assert.match(out, taskID)
-    assert.match(out, /状态 replied/)
-    assert.match(out, /最近启动好像慢了/)
+    const id = out.match(taskID)[0]
+    const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 5 })
+    assert.match(waited, /最近启动好像慢了/)
+    assert.equal(await call(client, "okashi_wait", { task: id, wait_seconds: 0 }), waited)
 
     const [session] = [...fake.sessions.values()]
     assert.equal(session.directory, "E:/fake/project")
@@ -66,10 +59,10 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
     assert.match(session.prompts[0], /宿主（host）/)
     assert.match(session.prompts[0], /最近启动好像慢了/)
 
-    const id = out.match(taskID)[0]
-    const [taskFile] = (await readdir(join(fake.home, "tasks"))).filter((name) => name.endsWith(".json"))
-    const record = JSON.parse(await readFile(join(fake.home, "tasks", taskFile), "utf8"))
+    const record = await taskRecord(fake, id)
     assert.equal(record.turns[0].text, "最近启动好像慢了，先看看，别改代码。")
+    assert.equal(record.status, "replied")
+    assert.equal(record.turns.length, 2)
 
     const status = await call(client, "okashi_status", { task: id })
     assert.match(status, /状态：replied/)
@@ -83,9 +76,10 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
     const next = await call(client, "okashi_delegate", {
       task: id,
       message: "只改重复读取配置的地方。",
-      wait_seconds: 5,
     })
-    assert.match(next, /收到：只改重复读取配置的地方/)
+    assert.ok(next.includes(id))
+    const reply = await call(client, "okashi_wait", { task: id, wait_seconds: 5 })
+    assert.match(reply, /收到：只改重复读取配置的地方/)
     assert.equal(fake.sessions.size, 1)
     assert.equal(session.prompts.length, 2)
     assert.equal(session.prompts[1], "只改重复读取配置的地方。")
@@ -95,101 +89,69 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
   }
 })
 
-test("host 还没回时返回还在跑，之后用 okashi_wait 取回话", async () => {
-  const fake = await startFakeOpenCode({ replyDelayMs: 250 })
-  const client = await openClient(fake)
-  try {
-    const out = await call(client, "okashi_delegate", {
-      message: "启动慢了，先看看。",
-      directory: "E:/fake/project",
-      wait_seconds: 0,
-    })
-    assert.match(out, /还在跑/)
-    const id = out.match(taskID)[0]
-
-    const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 5 })
-    assert.match(waited, /状态 replied/)
-    assert.match(waited, /启动慢了/)
-
-    // 再 wait 一次应该直接拿到已经记下的回话，不会重复等。
-    const again = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
-    assert.match(again, /启动慢了/)
-  } finally {
-    await client.close()
-    await fake.close()
-  }
-})
-
-test("host 中途提问：转达提前带回问题，回答后继续等到回话", async () => {
+test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续等答复和回话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 2000 })
-  const client = await openClient(fake)
-  process.env.OKASHI_HOME = fake.home
+  const miyu = await startFakeMiyu()
+  const client = await openClient(fake, miyu)
+  const host = await openClient(fake, miyu, "host-mcp")
   try {
-    // 假装 host 还在干活（会话一直忙到 2 秒后），中途问 supervisor 一个小决策。
-    const delegated = call(client, "okashi_delegate", {
+    const delegated = await call(client, "okashi_delegate", {
       message: "小决策测试",
       directory: "E:/fake/project",
       supervisor_session: "01a2a37d-test",
-      wait_seconds: 15,
     })
-
-    let taskID
-    for (let i = 0; i < 50 && !taskID; i++) {
+    const task = delegated.match(taskID)[0]
+    const waiting = call(client, "okashi_wait", { task, wait_seconds: 5 })
+    for (let i = 0; i < 50 && !(await taskRecord(fake, task)).waitingSince; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
-      const names = await readdir(join(fake.home, "tasks")).catch(() => [])
-      const task = names.find((name) => name.endsWith(".json"))
-      if (!task) continue
-      const record = JSON.parse(await readFile(join(fake.home, "tasks", task), "utf8"))
-      if (record.waitingSince) taskID = record.id
     }
-    assert.ok(taskID, "应该有任务的 waitingSince")
+    assert.ok((await taskRecord(fake, task)).waitingSince)
+    const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task })
+    const question = asked.match(/q_[0-9a-f]{8}/)[0]
 
-    const { askSupervisor } = await import("../dist/core/ask.js")
-    const asking = askSupervisor({ question: "要不要动 X？", task: taskID, waitSeconds: 10 })
-
-    const out = await delegated
-    assert.match(out, /宿主 中途在问你/)
+    const out = await waiting
+    assert.ok(out.includes(question))
     assert.match(out, /要不要动 X？/)
-    const qid = out.match(/q_[0-9a-f]{8}/)[0]
+    assert.equal(miyu.messages.length, 0)
+    assert.equal((await taskRecord(fake, task)).waitingSince, undefined)
 
-    await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
-    const answer = await asking
-    assert.equal(answer.answer, "先别动 X")
-
-    const waited = await call(client, "okashi_wait", { task: taskID, wait_seconds: 10 })
-    assert.match(waited, /状态 replied/)
-    assert.match(waited, /小决策测试/)
+    const [answer] = await Promise.all([
+      call(host, "supervisor_wait", { question, wait_seconds: 5 }),
+      call(client, "okashi_answer", { question, answer: "先别动 X" }),
+    ])
+    assert.match(answer, /先别动 X/)
+    const waited = await call(client, "okashi_wait", { task, wait_seconds: 5 })
+    assert.match(waited, /先别动 X/)
   } finally {
-    delete process.env.OKASHI_HOME
+    await host.close()
     await client.close()
+    await miyu.close()
     await fake.close()
   }
 })
 
-test("默认转达不阻塞，host 汇报自动唤醒门户", async () => {
+test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 1000 })
+  await mkdir(fake.home)
+  await writeFile(join(fake.home, "config.toml"), "[host_agent]\nreply_wait_seconds = 5\n")
   const miyu = await startFakeMiyu()
   const client = await openClient(fake, miyu)
-  const host = await openHostClient(fake, miyu)
+  const host = await openClient(fake, miyu, "host-mcp")
   try {
-    const started = Date.now()
     const out = await call(client, "okashi_delegate", {
       message: "查一下启动慢的原因。",
       directory: "E:/fake/project",
       supervisor_session: "01a2a37d-test",
     })
-    assert.ok(Date.now() - started < 800, "默认不等 host 跑完")
-    assert.match(out, /不阻塞当前会话/)
-    assert.doesNotMatch(out, /状态 replied/)
     const id = out.match(taskID)[0]
     const [session] = [...fake.sessions.values()]
+    assert.equal(session.done, false)
     assert.equal(session.prompts.length, 1)
 
-    const reported = await call(host, "supervisor_report", {
+    await call(host, "supervisor_report", {
       message: "阶段汇报：已经定位到重复读取配置。",
       task: id,
     })
-    assert.match(reported, /已自动唤醒门户/)
     assert.equal(miyu.messages.length, 1)
     assert.equal(miyu.messages[0].session, "01a2a37d-test")
     assert.equal(miyu.messages[0].from, "okashi")
@@ -209,37 +171,76 @@ test("默认转达不阻塞，host 汇报自动唤醒门户", async () => {
   }
 })
 
-test("默认提问不阻塞，门户答复自动唤醒宿主会话", async () => {
+test("投递工具不公开 wait_seconds，旧调用仍立即返回，门户答复唤醒宿主", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 1500 })
+  await mkdir(fake.home)
+  await writeFile(join(fake.home, "config.toml"), "[supervisor_agent]\nask_wait_seconds = 5\n")
   const miyu = await startFakeMiyu()
   const client = await openClient(fake, miyu)
-  const host = await openHostClient(fake, miyu)
+  const host = await openClient(fake, miyu, "host-mcp")
   try {
+    for (const [side, send, wait] of [
+      [client, "okashi_delegate", "okashi_wait"],
+      [host, "supervisor_ask", "supervisor_wait"],
+    ]) {
+      const { tools } = await side.listTools()
+      const properties = (name) => tools.find((tool) => tool.name === name).inputSchema.properties
+      assert.equal(properties(send).wait_seconds, undefined)
+      assert.equal(properties(wait).wait_seconds.type, "number")
+    }
     const out = await call(client, "okashi_delegate", {
       message: "小决策异步测试",
       directory: "E:/fake/project",
       supervisor_session: "01a2a37d-test",
-      wait_seconds: 0,
+      wait_seconds: 5,
     })
     const id = out.match(taskID)[0]
 
-    const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task: id })
-    assert.match(asked, /不阻塞当前会话/)
+    const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task: id, wait_seconds: 5 })
+    const [session] = [...fake.sessions.values()]
+    assert.equal(session.done, false)
     const qid = asked.match(/q_[0-9a-f]{8}/)[0]
     assert.equal(miyu.messages.length, 1)
     assert.equal(miyu.messages[0].session, "01a2a37d-test")
     assert.match(miyu.messages[0].text, /要不要动 X？/)
     assert.match(miyu.messages[0].text, /okashi_answer/)
 
-    const answered = await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
-    assert.match(answered, /已自动唤醒 host/)
-    const [session] = [...fake.sessions.values()]
+    await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
     assert.equal(session.prompts.length, 2)
     assert.match(session.prompts[1], /先别动 X/)
   } finally {
     await host.close()
     await client.close()
     await miyu.close()
+    await fake.close()
+  }
+})
+
+test("唤醒失败仍能取回问题和答复，转达失败则标记任务失败", async () => {
+  const fake = await startFakeOpenCode()
+  const client = await openClient(fake)
+  const host = await openClient(fake, undefined, "host-mcp")
+  try {
+    const out = await call(client, "okashi_delegate", {
+      message: "确认范围",
+      directory: "E:/fake/project",
+      supervisor_session: "missing-session",
+    })
+    const task = out.match(taskID)[0]
+    const asked = await call(host, "supervisor_ask", { task, question: "可以动 X 吗？" })
+    const question = asked.match(/q_[0-9a-f]{8}/)[0]
+    assert.ok((await call(client, "okashi_wait", { task, wait_seconds: 0 })).includes(question))
+
+    // 模拟绑定的 OpenCode 会话已不存在。
+    fake.sessions.clear()
+    await call(client, "okashi_answer", { question, answer: "先别动 X" })
+    assert.match(await call(host, "supervisor_wait", { question, wait_seconds: 0 }), /先别动 X/)
+    const result = await client.callTool({ name: "okashi_delegate", arguments: { task, message: "继续" } })
+    assert.ok(result.isError)
+    assert.equal((await taskRecord(fake, task)).status, "failed")
+  } finally {
+    await host.close()
+    await client.close()
     await fake.close()
   }
 })
