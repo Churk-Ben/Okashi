@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""NapCat（QQ 协议端）的无窗口运行扩展。
+
+路径、账号和密码都来自 Miyu 的设置（握手时交过来），不依赖 NAPCAT_QUICK_* 用户环境变量，
+也不依赖 NapCatQQ Desktop。人运行 `miyu napcat <命令>` 时用 `miyu config get` 读同一份设置。
+"""
+
+import ctypes
+import os
+import socket
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from miyu_ext import Extension
+
+VERSION = "0.1.0"
+ext = Extension("napcat", VERSION)
+
+STATE_DIR = os.environ.get("MIYU_STATE_DIR") or os.path.join(os.environ.get("TEMP", "."), "napcat")
+PID_FILE = os.path.join(STATE_DIR, "napcat.pid")
+LOG_FILE = os.path.join(STATE_DIR, "napcat.log")
+KEYS = ("napcat.dir", "napcat.runtime", "napcat.workdir", "napcat.account",
+        "napcat.password", "napcat.node", "napcat.auto_start")
+CREATE_NO_WINDOW = 0x08000000
+
+
+def pid_alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return code.value == 259
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def running_pid():
+    try:
+        with open(PID_FILE, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid_alive(pid) else None
+
+
+def settings_of(c):
+    base = (c.get("napcat.dir") or "").strip()
+    if not base:
+        raise ValueError("还没设 napcat.dir（放着 napcat.mjs 的 NapCat 目录）")
+    if not os.path.isfile(os.path.join(base, "napcat.mjs")):
+        raise ValueError("napcat.dir 里没有 napcat.mjs：" + base)
+    runtime = (c.get("napcat.runtime") or "").strip()
+    if not runtime:
+        raise ValueError("还没设 napcat.runtime（放着 node.exe、wrapper.node 的 QQ 运行时目录）")
+    node = (c.get("napcat.node") or "").strip() or os.path.join(runtime, "node.exe")
+    if not os.path.isfile(node):
+        raise ValueError("找不到 node.exe：" + node)
+    account = (c.get("napcat.account") or "").strip()
+    if not account:
+        raise ValueError("还没设 napcat.account（QQ 号）")
+    workdir = (c.get("napcat.workdir") or "").strip() or STATE_DIR
+    return {
+        "dir": base,
+        "runtime": runtime,
+        "node": node,
+        "account": account,
+        "password": c.get("napcat.password") or "",
+        "workdir": workdir,
+    }
+
+
+def start_napcat(c):
+    pid = running_pid()
+    if pid:
+        return "NapCat 已经在跑了（pid %d）。" % pid
+    cfg = settings_of(c)
+    os.makedirs(cfg["workdir"], exist_ok=True)
+    env = dict(os.environ)
+    env["NAPCAT_WRAPPER_PATH"] = os.path.join(cfg["runtime"], "wrapper.node")
+    env["NAPCAT_QQ_PACKAGE_INFO_PATH"] = os.path.join(cfg["runtime"], "package.json")
+    env["NAPCAT_QQ_VERSION_CONFIG_PATH"] = os.path.join(cfg["runtime"], "config.json")
+    env["NAPCAT_DISABLE_PIPE"] = "1"
+    env["NAPCAT_WORKDIR"] = cfg["workdir"]
+    env["NAPCAT_QUICK_ACCOUNT"] = cfg["account"]
+    env.pop("NAPCAT_QUICK_PASSWORD", None)
+    if cfg["password"]:
+        env["NAPCAT_QUICK_PASSWORD"] = cfg["password"]
+    os.makedirs(STATE_DIR, exist_ok=True)
+    log = open(LOG_FILE, "ab")
+    try:
+        proc = subprocess.Popen(
+            [cfg["node"], os.path.join(cfg["dir"], "napcat.mjs"), "-q", cfg["account"]],
+            cwd=cfg["dir"], env=env, stdin=subprocess.DEVNULL,
+            stdout=log, stderr=subprocess.STDOUT,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    finally:
+        log.close()
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(proc.pid))
+    return "NapCat 已启动（pid %d，日志 %s）。" % (proc.pid, LOG_FILE)
+
+
+def stop_napcat():
+    pid = running_pid()
+    if not pid:
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+        return "NapCat 没在跑。"
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+    else:
+        os.kill(pid, 15)
+    try:
+        os.remove(PID_FILE)
+    except OSError:
+        pass
+    return "NapCat 已停止（pid %d）。" % pid
+
+
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
+def status_text():
+    pid = running_pid()
+    lines = ["进程：" + ("在跑，pid %d" % pid if pid else "没在跑"),
+             "端口：3001 %s，6099 %s" % ("开" if port_open(3001) else "关", "开" if port_open(6099) else "关")]
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 1200))
+            tail = f.read().decode("utf-8", "replace").strip().splitlines()[-5:]
+        if tail:
+            lines.append("日志尾巴：\n" + "\n".join(tail))
+    except OSError:
+        pass
+    return "\n".join(lines)
+
+
+def auto_on():
+    value = ext.config.get("napcat.auto_start", True)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "是")
+
+
+@ext.tool("napcat_status",
+          "Show whether the headless NapCat process is running, its ports and the last log lines.",
+          access="read", display_name={"en": "NapCat status", "zh": "NapCat 状态"}, clicall=True)
+def tool_status(args, call):
+    return status_text()
+
+
+@ext.tool("napcat_start", "Start headless NapCat if it is not running; returns its pid.",
+          access="execute", display_name={"en": "Start NapCat", "zh": "启动 NapCat"})
+def tool_start(args, call):
+    try:
+        return start_napcat(ext.config)
+    except ValueError as e:
+        return "没启动：" + str(e)
+
+
+@ext.tool("napcat_stop", "Stop the headless NapCat process and its worker.", access="execute",
+          display_name={"en": "Stop NapCat", "zh": "停止 NapCat"})
+def tool_stop(args, call):
+    return stop_napcat()
+
+
+@ext.tool("napcat_restart", "Stop headless NapCat and start it again.", access="execute",
+          display_name={"en": "Restart NapCat", "zh": "重启 NapCat"})
+def tool_restart(args, call):
+    out = stop_napcat()
+    try:
+        return out + "\n" + start_napcat(ext.config)
+    except ValueError as e:
+        return out + "\n没启动：" + str(e)
+
+
+@ext.ready
+def on_ready():
+    if not auto_on():
+        return
+    try:
+        print(start_napcat(ext.config), file=sys.stderr, flush=True)
+    except Exception as e:
+        print("napcat auto start skipped: %s" % e, file=sys.stderr, flush=True)
+
+
+@ext.on_config
+def on_config(changed):
+    if "napcat.auto_start" in changed and auto_on() and not running_pid():
+        try:
+            print(start_napcat(ext.config), file=sys.stderr, flush=True)
+        except Exception as e:
+            print("napcat auto start skipped: %s" % e, file=sys.stderr, flush=True)
+
+
+def serve():
+    try:
+        ext.run()
+    finally:
+        stop_napcat()
+
+
+def cli(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("用法：miyu napcat <status|start|stop|restart>")
+        return 0
+    c = {}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MIYU_CALL_")}
+    for key in KEYS:
+        try:
+            p = subprocess.run(["miyu", "config", "get", key], capture_output=True, text=True, timeout=20, env=env)
+            if p.returncode == 0 and p.stdout.strip():
+                c[key] = p.stdout.strip()
+        except Exception:
+            pass
+    cmd = argv[0]
+    try:
+        if cmd == "status":
+            print(status_text())
+            return 0
+        if cmd == "start":
+            print(start_napcat(c))
+            return 0
+        if cmd == "stop":
+            print(stop_napcat())
+            return 0
+        if cmd == "restart":
+            print(stop_napcat())
+            print(start_napcat(c))
+            return 0
+    except ValueError as e:
+        print("没成功：" + str(e), file=sys.stderr)
+        return 1
+    print("不认识的命令：" + cmd, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args == ["serve"]:
+        serve()
+    else:
+        sys.exit(cli(args))
+
