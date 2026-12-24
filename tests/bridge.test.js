@@ -41,15 +41,23 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
     })
     assert.match(out, taskID)
     assert.match(out, /状态 replied/)
-    assert.match(out, /收到：最近启动好像慢了/)
+    assert.match(out, /最近启动好像慢了/)
 
     const [session] = [...fake.sessions.values()]
     assert.equal(session.directory, "E:/fake/project")
+    assert.equal(session.prompts.length, 1)
+    assert.match(session.prompts[0], /宿主（host）/)
+    assert.match(session.prompts[0], /最近启动好像慢了/)
 
     const id = out.match(taskID)[0]
+    const [taskFile] = (await readdir(join(fake.home, "tasks"))).filter((name) => name.endsWith(".json"))
+    const record = JSON.parse(await readFile(join(fake.home, "tasks", taskFile), "utf8"))
+    assert.equal(record.turns[0].text, "最近启动好像慢了，先看看，别改代码。")
+
     const status = await call(client, "okashi_status", { task: id })
     assert.match(status, /状态：replied/)
     assert.match(status, /最近回话：收到：/)
+    assert.match(status, /最近转达：最近启动好像慢了，先看看，别改代码。/)
 
     const list = await call(client, "okashi_list", {})
     assert.ok(list.includes(id))
@@ -62,6 +70,8 @@ test("新任务：转达后收到 host 的回话，并记进任务", async () =>
     })
     assert.match(next, /收到：只改重复读取配置的地方/)
     assert.equal(fake.sessions.size, 1)
+    assert.equal(session.prompts.length, 2)
+    assert.equal(session.prompts[1], "只改重复读取配置的地方。")
   } finally {
     await client.close()
     await fake.close()
@@ -82,11 +92,11 @@ test("host 还没回时返回还在跑，之后用 okashi_wait 取回话", async
 
     const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 5 })
     assert.match(waited, /状态 replied/)
-    assert.match(waited, /收到：启动慢了/)
+    assert.match(waited, /启动慢了/)
 
     // 再 wait 一次应该直接拿到已经记下的回话，不会重复等。
     const again = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
-    assert.match(again, /收到：启动慢了/)
+    assert.match(again, /启动慢了/)
   } finally {
     await client.close()
     await fake.close()
@@ -131,7 +141,7 @@ test("host 中途提问：转达提前带回问题，回答后继续等到回话
 
     const waited = await call(client, "okashi_wait", { task: taskID, wait_seconds: 10 })
     assert.match(waited, /状态 replied/)
-    assert.match(waited, /收到：小决策测试/)
+    assert.match(waited, /小决策测试/)
   } finally {
     delete process.env.OKASHI_HOME
     await client.close()

@@ -1,6 +1,6 @@
 /** 转达与收话：supervisor 的话送进绑定的 OpenCode 会话，host 的回话写回任务记录；等的时候把 host 的提问带出来。 */
 
-import { clampWait, loadConfig } from "./config.js"
+import { clampWait, composePrompt, loadConfig } from "./config.js"
 import { OpenCode, latestReply } from "./opencode.js"
 import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
 
@@ -91,6 +91,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   const oc = await OpenCode.connect()
   const host = (await loadConfig()).host_agent
   let task: Task | undefined
+  let firstPrompt = message
   if (input.task) {
     task = await loadTask(input.task)
     if (!task) throw new Error(`没有这个任务：${input.task}`)
@@ -99,6 +100,8 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
     const sessionID = await oc.createSession(input.directory, input.title)
     task = newTask(input.directory, sessionID, input.title || summarize(message))
     await saveTask(task)
+    // 初始提示词只在新会话的第一句话前面带一次，不记进任务轮次。
+    firstPrompt = composePrompt(host.initial_prompt, message)
   }
   if (input.supervisorSession !== undefined && task.supervisorSession !== input.supervisorSession) {
     task.supervisorSession = input.supervisorSession
@@ -112,7 +115,7 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   await saveTask(task)
 
   try {
-    await oc.prompt(task.sessionID, message)
+    await oc.prompt(task.sessionID, firstPrompt)
   } catch (error) {
     task.status = "failed"
     task.waitingSince = undefined

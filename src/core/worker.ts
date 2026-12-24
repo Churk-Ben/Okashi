@@ -1,7 +1,7 @@
 /** 力工：host 通过它把活派给 worker（Codex CLI），再等回话。 */
 
 import { Codex, type ThreadOptions } from "@openai/codex-sdk"
-import { clampWait, loadConfig, type Config } from "./config.js"
+import { clampWait, composePrompt, loadConfig, type Config } from "./config.js"
 import { listWorkers, loadWorker, newWorker, saveWorker, type Worker, type WorkerSettings } from "./store.js"
 
 export interface DispatchInput {
@@ -117,6 +117,8 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     worker = newWorker(input.directory, input.title || summarize(prompt))
     worker.settings = snapshotOf(config)
   }
+  // 初始提示词只在新线程的第一句话前面带一次，不记进力工轮次。
+  const firstPrompt = worker.threadID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
 
   const sentAt = Date.now()
   worker.turns.push({ role: "host", text: prompt, at: sentAt })
@@ -124,7 +126,7 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   worker.error = undefined
   await saveWorker(worker)
 
-  startTurn(worker, prompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
+  startTurn(worker, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds)
   return waitForWorker(
     worker.id,
     sentAt,
