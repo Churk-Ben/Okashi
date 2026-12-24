@@ -12,10 +12,13 @@ export async function startFakeMiyu() {
   const run = join(home, "run")
   await mkdir(run, { recursive: true })
   const socketPath =
-    process.platform === "win32" ? `\\\\.\\pipe\\okashi-fake-miyu-${randomUUID()}` : join(run, "socket")
+    process.platform === "win32" ? `\\\\.\\pipe\\okashi-fake-miyu-${randomUUID()}` : join(run, "core.sock")
   const messages = []
+  const sockets = new Set()
 
   const server = createServer((socket) => {
+    sockets.add(socket)
+    socket.once("close", () => sockets.delete(socket))
     socket.setEncoding("utf8")
     let buffer = ""
     socket.on("data", (chunk) => {
@@ -57,18 +60,25 @@ export async function startFakeMiyu() {
     })
   })
 
-  await new Promise((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(socketPath, resolve)
-  })
-  await writeFile(join(run, "socket"), socketPath + "\n")
-  await writeFile(join(run, "token"), token + "\n")
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(socketPath, resolve)
+    })
+    // run/socket 是注册文件，里面写实际连接路径；Unix 套接字不能和它共用同一个路径。
+    await writeFile(join(run, "socket"), socketPath + "\n")
+    await writeFile(join(run, "token"), token + "\n")
+  } catch (error) {
+    await new Promise((resolve) => server.close(resolve))
+    throw error
+  }
 
   return {
     home,
     token,
     messages,
     async close() {
+      for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
     },
   }

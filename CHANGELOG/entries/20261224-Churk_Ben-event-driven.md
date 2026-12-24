@@ -44,3 +44,8 @@
   - 门户运行中收到宿主汇报：门户正在 shell 关卡等待时 harness 汇报在 `turn.ended` 前到达，下一次模型调用看到并在同一轮回复中确认了汇报内容。
   - 旧工具兼容：显式 `wait_seconds: 15` 的 `okashi_delegate` 同步带回宿主回话（实际约 2.1s），`okashi_wait` 直接返回同一回话；`supervisor_ask` 默认不阻塞并唤醒门户，`okashi_answer` 自动唤醒宿主，宿主再用 `supervisor_report` 回报，整条问答链走通。
 - 未做：Miyu 平台私聊（QQ / Telegram）会话里的静默投递未在真实聊天会话验证，仅保留 trigger 文案提示使用平台 `skip_reply`。
+
+## 后续修正：Linux CI 测试替身
+
+- 2026-12-24：Windows 上 `tests/helpers/fake-miyu.js` 用命名管道并单独写 `run/socket` 注册文件，Linux 上却把 Unix 套接字直接监听在 `run/socket`，随后再往同一路径写注册文件失败；失败的用例又在 `try` 之前已经启动假 Miyu 服务，旧服务未关闭导致测试进程不退出。改为非 Windows 平台监听 `run/core.sock`，`run/socket` 只写连接路径，并在启动失败或关闭时回收服务与连接。
+- 验证：本地 `pnpm format:check`、`pnpm typecheck`、`pnpm build`、`pnpm test`（10 个用例）通过。
