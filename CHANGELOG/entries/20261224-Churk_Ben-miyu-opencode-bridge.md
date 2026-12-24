@@ -26,4 +26,4 @@
 - `pnpm typecheck` 通过。
 - `pnpm build && node --test tests/*.test.js`：3 个用例全部通过（假 OpenCode 服务）。
 - 在本机 Miyu 上保存配置后，core 日志出现 `mcp started service=okashi`、`mcp tools registered service=okashi tools=4`。
-- 真实模型验收（真的给 Astra 发一条任务）尚未进行。
+- 真实链路验收：通过 Miyu 的 `okashi_delegate` 给 `E:\okashi` 下的新 OpenCode 会话发了一条测试任务，同步等到了 Astra 的回话并记入任务 `t_a2607794`（会话 `ses_d5a464e3cffeebXm06KZf62Lck`，状态 `replied`）。
