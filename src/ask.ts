@@ -4,7 +4,7 @@ import { clampWait, loadConfig } from "./config.js"
 import { listTasks, loadQuestion, loadTask, newQuestion, saveQuestion, type Question, type Task } from "./store.js"
 
 export interface AskInput {
-  /** 要问 Miyu 的具体问题，带上判断需要的最小上下文。 */
+  /** 要问 supervisor 的具体问题，带上判断需要的最小上下文。 */
   question: string
   /** host 所在的 OpenCode 会话 ID；MCP 调用时会自动带上，用来找任务。 */
   opencodeSession?: string

@@ -1,4 +1,4 @@
-/** 本地记录：任务（Miyu ↔ Astra）和力工（Astra ↔ Sol），各存一类 JSON 文件。 */
+/** 本地记录：任务（supervisor ↔ host）和力工（host ↔ worker），各存一类 JSON 文件。 */
 
 import { randomBytes } from "node:crypto"
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
@@ -24,7 +24,7 @@ export interface Task {
   sessionID: string
   /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
   supervisorSession?: string
-  /** 有 Miyu 转达正在同步等这个任务时记下开始时间；Astra 才能用 miyu_ask 直接问。 */
+  /** 有 supervisor 转达正在同步等这个任务时记下开始时间；host 才能用 supervisor_ask 直接问。 */
   waitingSince?: number
   status: TaskStatus
   createdAt: number
@@ -40,18 +40,18 @@ export interface WorkerSettings {
   skipGitRepoCheck: boolean
 }
 
-/** 一个力工就是一段 Codex 会话（thread），归 Astra 管。 */
+/** 一个力工就是一段 Codex 会话（thread），归 host 管。 */
 export interface Worker {
   id: string
   title: string
-  /** Sol 干活的项目目录。 */
+  /** worker 干活的项目目录。 */
   directory: string
   /** Codex thread ID；第一轮跑完后才有。 */
   threadID?: string
   /** 创建时的权限快照；旧记录没有就按当前配置。 */
   settings?: WorkerSettings
   status: WorkerStatus
-  /** 失败时给 Astra 看的原因。 */
+  /** 失败时给 host 看的原因。 */
   error?: string
   createdAt: number
   updatedAt: number
@@ -60,7 +60,7 @@ export interface Worker {
 
 export type QuestionStatus = "waiting" | "answered" | "failed"
 
-/** Astra 问 Miyu 的一个小决策；问题投进父会话，答复写回这里。 */
+/** host 问 supervisor 的一个小决策；问题投进父会话，答复写回这里。 */
 export interface Question {
   id: string
   taskID: string

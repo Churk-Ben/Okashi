@@ -25,3 +25,11 @@
 
 - `pnpm typecheck`、`pnpm build`；`node --test tests/*.test.js` 7 个用例通过（测试里的 MCP 入口改成 `dist/supervisor-mcp.js`，`miyu_session` 改 `supervisor_session`）。
 - 尚未做：改完名字后的真实链路验收（Miyu 重新拉起新 MCP 进程、OpenCode 新会话看到新的 6 个工具名）。
+
+## 验收补充
+
+- 清理改名残留：`src/worker.ts` 的 `waitForSol` → `waitForWorker`；`src/store.ts`、`src/ask.ts`、`src/bridge.ts` 注释里的旧工具名 `miyu_ask` 和旧角色名改回角色称谓。
+- 核对文档与配置样例：`config.example.toml` 的等待项已指向 `supervisor_ask` / `supervisor_wait` / `worker_dispatch` / `worker_wait`；仓库当前代码与样例中无旧工具名、旧参数、旧字段残留（历史 changelog 按原记录保留）。本机 `~/.miyu/etc/config.toml` 与 OpenCode 配置入口分别指向 `dist/supervisor-mcp.js`、`dist/host-mcp.js`（仅核对，未改动）。
+- 旧记录：核对本机 `~/.okashi` 现有任务、力工、询问记录，均已是 `supervisorSession` 与 `supervisor` / `host` / `worker` 角色；仍未保留旧字段兼容读取。
+- MCP 工具面：`dist/supervisor-mcp.js` 暴露 `okashi_answer` / `okashi_delegate` / `okashi_list` / `okashi_status` / `okashi_wait`；`dist/host-mcp.js` 暴露 `supervisor_ask` / `supervisor_wait` / `worker_dispatch` / `worker_list` / `worker_status` / `worker_wait`。
+- 真实力工链路：用隔离的临时 `OKASHI_HOME` 通过 `dist/host-mcp.js` 调 `worker_dispatch`，力工 `w_94c91391` 返回「链路正常」，状态 `done`。
