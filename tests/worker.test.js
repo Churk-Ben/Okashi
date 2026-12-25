@@ -293,6 +293,8 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
     Object.assign(new Error("PRIVATE_BINARY"), { code: "ENOENT", syscall: "spawn codex" }),
     [modelErrorEvent, { type: "turn.failed", error: { message: "PRIVATE_FAILURE" } }],
     [modelErrorEvent],
+    // 部分正文后的流错误即使正常 EOF，也不能作为成功回复交付。
+    [{ type: "item.completed", item: { type: "agent_message", text: "PRIVATE_PARTIAL_REPLY" } }, modelErrorEvent],
   ]
   const reasons = []
   for (const failure of failures) {
@@ -301,8 +303,11 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
     assert.equal(reported.saved.status, "failed")
     assert.equal(reported.session, "host_a")
     assert.ok(!JSON.stringify(reported).includes("PRIVATE_"))
-    assert.equal((await viewWorker(dispatched.worker.id)).worker.error, reported.saved.error)
+    const view = await viewWorker(dispatched.worker.id)
+    assert.equal(view.worker.error, reported.saved.error)
+    assert.equal(view.lastReply, undefined)
     reasons.push(reported.saved.error)
   }
   assert.equal(new Set(reasons).size, 3)
+  assert.equal(reasons.at(-1), reasons.at(-2))
 })

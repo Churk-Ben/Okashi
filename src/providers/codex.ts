@@ -82,12 +82,12 @@ export const codexWorkerProvider: WorkerProvider<WorkerSettings> = {
         // 按 SDK run 的规则取最后一个 turn 的最后一条助手消息。
         if (event.type === "turn.started") reply = ""
         if (event.type === "item.completed" && event.item.type === "agent_message") reply = event.item.text
-        // error 后仍可能恢复成功；只在最终失败时交付已知的安全诊断。
+        // error 后仍可能恢复；只有带正文的成功终态才能清除临时错误。
         if (event.type === "error") streamFailure = safeFailure(event) ?? streamFailure ?? new Error("Codex 执行失败")
         if (event.type === "turn.failed") throw safeFailure(event.error) ?? streamFailure ?? new Error("Codex 执行失败")
         if (event.type === "turn.completed" && reply.trim()) streamFailure = undefined
       }
-      if (streamFailure && !reply.trim()) throw streamFailure
+      if (streamFailure) throw streamFailure
       return reply
     } catch (error) {
       throw safeFailure(error) ?? streamFailure ?? error
