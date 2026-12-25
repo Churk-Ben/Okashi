@@ -136,6 +136,7 @@ export async function startFakeOpenCode(options = {}) {
     serviceFile,
     home: join(dir, "home"),
     sessions,
+    finish,
     requests,
     async close() {
       for (const session of sessions.values()) {

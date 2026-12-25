@@ -129,7 +129,10 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
       inputSchema: {
         task: z.string().describe("任务 ID"),
         wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
-        after: z.string().optional().describe("原样传入上一条结果独立行中的 after 游标，只等待同轮后续事件；不传则重读"),
+        after: z
+          .string()
+          .optional()
+          .describe("原样传入上一条结果独立行中的 after 游标，只等待同轮后续事件；不传则重读"),
       },
     },
     async ({ task, wait_seconds, after }, { signal }) => {
