@@ -18,13 +18,12 @@ function failure(error: unknown): ToolResult {
 }
 
 function harnessDetails(worker: Worker) {
-  const harness = worker.harness === undefined ? "codex" : worker.harness
+  const harness = worker.harness ?? "codex"
   return {
-    harness,
-    model: worker.settings?.model || (worker.settings ? "（未指定，随原生默认）" : "（未记录）"),
-    session:
-      (harness === "opencode" ? worker.workerSessionID : harness === "codex" ? worker.threadID : undefined) ??
-      "（尚未取得）",
+    harness: worker.protocol === "acp" ? harness : `${harness}（旧记录，只读）`,
+    model:
+      worker.effective?.model || worker.settings?.model || (worker.settings ? "（未指定，随原生默认）" : "（未记录）"),
+    session: worker.workerSessionID ?? worker.threadID ?? "（尚未取得）",
   }
 }
 
@@ -41,9 +40,10 @@ function render(result: DispatchResult, label: string, watch?: "set" | "cancel")
   }
   if (watch === "cancel") return `${head}\n已取消本轮提醒，力工继续执行，完成、失败或执行超时后仍会通知派活会话。`
   if (watch === "set") return `${head}\n已设置一次性提醒，到时仍在运行才提醒。完成、失败或执行超时后仍会通知派活会话。`
-  const wake = worker.opencodeSession
-    ? "派活会话可结束本次响应，完成、失败或执行超时后会自动唤醒。需要中途提醒可用 worker_watch。"
-    : "本轮缺少派活会话，无法自动唤醒或设置提醒。"
+  const wake =
+    (worker.hostSessionID ?? worker.opencodeSession)
+      ? "派活会话可结束本次响应，完成、失败或执行超时后会自动唤醒。需要中途提醒可用 worker_watch。"
+      : "本轮缺少派活会话，无法自动唤醒或设置提醒。"
   return `${head}\n${label}还在执行。${wake}可用 worker_status 查状态、worker_wait 主动取结果。`
 }
 
@@ -65,24 +65,23 @@ export function registerHostTools(
     {
       title: "派活给 worker",
       description:
-        "派 worker 在 directory 中调查、实现、验证或审查；默认使用配置中的 Harness 与模型（初始为 Codex），Codex 沙箱和审批由配置决定。OpenCode 沿用原生权限，不受 Codex 沙箱或审批设置约束，只读 Codex 的限制不能跨 Harness 沿用。可先派只读调查，实现按已汇报方案的步骤派发。" +
-        "新力工必填 directory，可选 harness、model；OpenCode 须先启用。续派只带 worker ID 和指令，不传 harness 或 model，沿用原会话和快照，OpenCode 禁用后不能续派。投递后立即返回 ID，可结束本次响应。" +
-        "收尾未确认、旧失败未记录收尾状态或缺少原生会话 ID 时只可查询，不可续派；先核实原会话与已有执行结果，再新建力工，不自动重做。" +
+        "按已汇报方案派活，须配置 v2 已启用的外部 ACP 档案。默认拒绝 ACP 权限请求，原生工具仍受各 agent 自身权限控制，须核实其沙箱。" +
+        "新力工必填 directory，可选 harness、model；续派只带 worker ID 和指令，沿用原会话与设置。接收后立即返回 ID，不代表已完成。" +
+        "旧 SDK/HTTP 记录或收尾不明时仅可查询；先核实执行结果再新建，不自动重做。无法区分最终正文时不交付。" +
         "完成、失败或执行超时后自动唤醒派活会话；中途提醒用 worker_watch，缺少会话或未收到通知用 worker_wait 或 worker_status。取回结果后由宿主按方案验收并汇报。",
       inputSchema: {
         prompt: z
           .string()
           .describe("调查写清问题、只读范围和所需证据；实施写清方案步骤、目标、范围、限制、验收标准和所需证据"),
-        directory: z.string().optional().describe("新力工必填：worker 干活的项目目录"),
+        directory: z.string().optional().describe("新力工必填：项目目录的绝对路径"),
         worker: z.string().optional().describe("已有力工的 ID；不填就新开一个"),
         title: z.string().optional().describe("新力工的标题；不填从第一句话截"),
-        harness: z.enum(["codex", "opencode"]).optional().describe("仅新建时选择；省略沿用 worker_agent.backend"),
-        model: z
+        harness: z
           .string()
-          .trim()
           .min(1)
           .optional()
-          .describe("仅新建时覆盖模型；Codex 用原生名称，OpenCode 用 provider/model[#variant]"),
+          .describe("已启用的 ACP 档案 ID；仅新建可选，省略沿用 worker_agent.backend"),
+        model: z.string().min(1).optional().describe("仅新建时覆盖模型，使用该 ACP agent 提供的模型选项 ID"),
       },
     },
     async ({ prompt, directory, worker, title, harness, model }, extra) => {
@@ -182,7 +181,7 @@ export function registerHostTools(
           `状态：${found.status}`,
           `收尾状态：${settlement}`,
           `本轮派活：第 ${prompts.length} 轮，派活时间 ${prompts.at(-1)?.at ?? "（未记录）"}`,
-          `本轮派活会话：${found.opencodeSession ?? "（未记录，无法自动唤醒，请用 worker_wait 或 worker_status）"}`,
+          `本轮派活会话：${found.hostSessionID ?? found.opencodeSession ?? "（未记录，无法自动唤醒，请用 worker_wait 或 worker_status）"}`,
           `目录：${found.directory}`,
           `Harness：${harness}`,
           `所选模型：${model}`,

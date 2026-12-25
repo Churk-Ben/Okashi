@@ -5,424 +5,206 @@ import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Codex } from "@openai/codex-sdk"
-import { HostSession } from "../dist/host/session.js"
-import { loadConfig } from "../dist/entrypoints/config.js"
-import { createNotifyHost } from "../dist/host/notify.js"
-import { codexWorkerProvider } from "../dist/providers/codex.js"
-import { opencodeWorkerProvider } from "../dist/providers/opencode.js"
-import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/host/store.js"
 import { createAssignments } from "../dist/host/assignments.js"
+import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/host/store.js"
+import { WorkerExecutionError } from "../dist/worker/api.js"
 
-const assignments = () =>
-  createAssignments(
-    async () => (await loadConfig()).worker_agent,
-    createNotifyHost(async () => (await loadConfig()).host_agent),
-    codexWorkerProvider,
-    opencodeWorkerProvider,
-  )
-const { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } = assignments()
-
-const modelErrorEvent = {
-  type: "error",
-  message: JSON.stringify({ error: { code: "model_not_found", message: "PRIVATE_MODEL" } }),
-}
-
-async function fixture(t, beforeIdentity) {
-  const home = await mkdtemp(join(tmpdir(), "okashi-worker-"))
-  const oldHome = process.env.OKASHI_HOME
-  const oldConfig = process.env.OKASHI_CONFIG
-  process.env.OKASHI_HOME = home
-  process.env.OKASHI_CONFIG = join(home, "config.toml")
+/** 执行端在取得会话和结束两个位置可控暂停，验证宿主的磁盘状态和通知顺序。 */
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "okashi-worker-"))
+  const old = process.env.OKASHI_HOME
+  process.env.OKASHI_HOME = directory
   t.after(async () => {
-    if (oldHome === undefined) delete process.env.OKASHI_HOME
-    else process.env.OKASHI_HOME = oldHome
-    if (oldConfig === undefined) delete process.env.OKASHI_CONFIG
-    else process.env.OKASHI_CONFIG = oldConfig
-    await rm(home, { recursive: true, force: true })
+    if (old === undefined) delete process.env.OKASHI_HOME
+    else process.env.OKASHI_HOME = old
+    await rm(directory, { recursive: true, force: true })
   })
   const errors = t.mock.method(console, "error", () => {})
-  const messages = []
+  const config = {
+    backend: "fake",
+    agents: { fake: { command: "fake", args: [], enabled: true, model: "default", options: { mode: "read-only" } } },
+    turn_timeout_seconds: 0,
+    initial_prompt: "首次",
+    wait_seconds: 1,
+    max_wait_seconds: 2,
+  }
   const events = new EventEmitter()
   const runs = []
-  let nextThread = 1
-  const thread = (id, options) => {
-    const threadID = id ?? `thread_${nextThread++}`
-    return {
-      id: threadID,
-      async runStreamed(input, { signal }) {
-        runs.push({ id, threadID, input, options, signal })
-        const next = once(events, "finish")
-        async function* stream() {
-          if (beforeIdentity) await beforeIdentity()
-          yield { type: "thread.started", thread_id: threadID }
-          yield { type: "turn.started" }
-          yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
-          events.emit("started")
-          const [text] = await next
-          if (text instanceof Error) throw text
-          if (Array.isArray(text)) {
-            yield* text
-            return
-          }
-          if (text && typeof text === "object") {
-            yield { type: "turn.failed", error: text }
-            return
-          }
-          if (!text) {
-            yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
-            return
-          }
-          yield { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } }
-          yield { type: "item.completed", item: { type: "agent_message", text } }
-          yield { type: "turn.completed" }
-        }
-        return { events: stream() }
-      },
-    }
+  const messages = []
+  const path = (id) => join(directory, "workers", id + ".json")
+  const raw = (id) => readFileSync(path(id), "utf8")
+  async function notify(session, text) {
+    const id = text.match(/w_[a-f0-9]{8}/)[0]
+    messages.push({ session, text, saved: JSON.parse(raw(id)) })
+    events.emit("sent")
+    if (session === "host_b") throw new Error("PRIVATE_DELIVERY")
   }
-  t.mock.method(Codex.prototype, "startThread", (options) => thread(undefined, options))
-  t.mock.method(Codex.prototype, "resumeThread", thread)
-  t.mock.method(HostSession, "connect", async () => ({
-    async prompt(session, text) {
-      const id = text.match(/w_[0-9a-f]{8}/)[0]
-      const saved = JSON.parse(readFileSync(join(home, "workers", id + ".json"), "utf8"))
-      messages.push({ session, text, saved })
-      events.emit("sent")
-      if (session === "host_b") throw new Error("PRIVATE_DELIVERY")
+  const executor = {
+    async run(input) {
+      const started = Promise.withResolvers()
+      const finish = Promise.withResolvers()
+      const id = input.sessionID ?? `native_${runs.length}`
+      runs.push({ input, id, started, finish })
+      await executor.gate
+      if (!input.sessionID) await input.onSession(id)
+      await input.onSession(id, { ...input.profile.options, model: input.profile.model })
+      input.onProgress("tool_call")
+      started.resolve()
+      return finish.promise
     },
-  }))
-  async function finish(text) {
+  }
+  const host = () => createAssignments(async () => config, notify, executor)
+  const create = { directory, prompt: "检查", hostSessionID: "host_a", model: "selected" }
+  async function finish(value) {
     const sent = once(events, "sent")
-    events.emit("finish", text)
+    const run = runs.at(-1)
+    await run.started.promise
+    if (value instanceof Error) run.finish.reject(value)
+    else run.finish.resolve(value)
     await sent
     return messages.at(-1)
   }
-  return { messages, events, runs, finish, errors }
+  return { host, create, config, executor, events, errors, runs, messages, finish, path, raw }
 }
 
-test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧记录回退当前配置", async (t) => {
-  const { messages, events, runs, finish, errors } = await fixture(t)
+test("派活先保存原生身份，提醒及通知归本轮宿主，续派固定档案和实际选择", async (t) => {
+  const { host, create, config, runs, messages, finish, errors, raw } = await fixture(t)
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const create = { directory: "E:/fake/project", prompt: "检查" }
-  await assert.rejects(dispatch({ ...create, harness: "unknown" }))
-  await assert.rejects(dispatch({ ...create, model: "  " }))
-  await assert.rejects(dispatch({ ...create, harness: "opencode", model: "provider/model" }))
-  const started = once(events, "started")
-  const first = await dispatch({
-    prompt: "先查启动为什么慢。",
-    directory: "E:/fake/project",
-    hostSessionID: "host_a",
-  })
-  await started
+  const a = host(),
+    b = host()
+  await assert.rejects(a.dispatch({ ...create, harness: "missing" }))
+  const first = await a.dispatch(create)
   const worker = first.worker.id
-  const a = { worker, hostSessionID: "host_a" }
-  const b = { worker, hostSessionID: "host_b" }
+  await runs[0].started.promise
   assert.equal(first.stillRunning, true)
-  assert.equal(first.worker.harness, "codex")
-  const active = (await viewWorker(worker)).worker
-  assert.equal(active.status, "running")
-  assert.equal(active.threadID, "thread_1")
-  assert.equal(first.worker.turns[0].text, "先查启动为什么慢。")
-  assert.equal(runs[0].id, undefined)
-  assert.match(runs[0].input, /力工（worker/)
-  assert.match(runs[0].input, /先查启动为什么慢。/)
-  assert.deepEqual(first.worker.settings, {
-    model: "",
-    sandboxMode: "workspace-write",
-    approvalPolicy: "never",
-    skipGitRepoCheck: true,
-  })
-  assert.deepEqual(runs[0].options, {
-    workingDirectory: first.worker.directory,
-    sandboxMode: "workspace-write",
-    approvalPolicy: "never",
-    skipGitRepoCheck: true,
-  })
-  await assert.rejects(watchWorker({ worker }))
-  await assert.rejects(watchWorker({ ...a, afterSeconds: 0 }))
-  const other = assignments()
-  await assert.rejects(other.watchWorker(a))
-  await Promise.all([watchWorker({ ...a, afterSeconds: 1 }), watchWorker(a)])
-  await assert.rejects(watchWorker({ ...b, cancel: true }))
+  assert.equal(runs[0].input.prompt, "首次\n\n检查")
+  assert.ok(!Object.hasOwn(runs[0].input, "hostSessionID"))
+  const active = (await b.viewWorker(worker)).worker
+  assert.equal(active.workerSessionID, runs[0].id)
+  assert.deepEqual(active.effective, { mode: "read-only", model: "selected" })
+  assert.equal(active.turns[0].text, create.prompt)
+  const watch = { worker, hostSessionID: "host_a" }
+  await assert.rejects(b.watchWorker(watch))
+  await assert.rejects(a.watchWorker({ ...watch, hostSessionID: "host_b" }))
+  await a.watchWorker({ ...watch, afterSeconds: 1 })
+  await a.watchWorker(watch)
   t.mock.timers.tick(59000)
   assert.equal(messages.length, 0)
-  const reminder = once(events, "sent")
   t.mock.timers.tick(1000)
-  await reminder
   assert.equal(messages[0].session, "host_a")
   assert.equal(messages[0].saved.status, "running")
-  assert.ok(messages[0].text.includes("item.started"))
-  assert.ok(messages[0].text.includes("command_execution"))
-  assert.ok(!messages[0].text.includes("PRIVATE_COMMAND"))
+  assert.ok(messages[0].text.includes("tool_call"))
   t.mock.timers.tick(60000)
-  assert.equal((await waitWorker(worker, 0)).stillRunning, true)
-  await watchWorker(a)
-  const report = "Basic usage\ntoken: number\nsecret: boolean"
-  const done = await finish([
-    modelErrorEvent,
-    { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } },
-    { type: "item.completed", item: { type: "agent_message", text: `${report}\nBearer PRIVATE_KEY` } },
-    { type: "turn.completed" },
-  ])
-  assert.equal(done.session, "host_a")
-  assert.equal(done.saved.status, "done")
-  assert.ok(done.text.includes(report))
-  assert.ok(done.saved.turns.at(-1).text.includes(report))
-  assert.ok(!JSON.stringify(done).includes("PRIVATE_INTERMEDIATE"))
+  assert.equal(messages.length, 1)
+  assert.equal((await b.waitWorker(worker, 0)).stillRunning, true)
+  const done = await finish("token: number\nBearer PRIVATE_KEY")
   assert.ok(!JSON.stringify(done).includes("PRIVATE_KEY"))
-  assert.equal((await watchWorker(a)).reply, done.saved.turns.at(-1).text)
+  assert.ok(done.saved.turns.at(-1).text.includes("token: number"))
+  assert.equal((await a.watchWorker(watch)).reply, done.saved.turns.at(-1).text)
   assert.equal(first.worker.status, "running")
-  assert.equal(done.saved.threadID, "thread_1")
 
-  await writeFile(
-    process.env.OKASHI_CONFIG,
-    `[worker_agent]
-backend = "opencode"
-initial_prompt = "配置变更后的首轮提示"
-[worker_agent.codex]
-model = "fake-model"
-sandbox_mode = "read-only"
-approval_policy = "on-request"
-skip_git_repo_check = false
-`,
-  )
-  await assert.rejects(dispatch({ ...create, model: "missing-provider" }))
-  const next = { ...b, prompt: "再修掉重复读取。" }
-  await assert.rejects(dispatch({ ...next, model: "fake-model" }))
-  const results = await Promise.allSettled([dispatch(next), other.dispatch(next)])
+  const next = { worker, prompt: "再检查", hostSessionID: "host_b" }
+  const before = raw(worker)
+  await assert.rejects(a.dispatch({ ...next, model: "other" }))
+  config.agents.fake.options.mode = "full"
+  await assert.rejects(a.dispatch(next))
+  config.agents.fake.options.mode = "read-only"
+  assert.equal(raw(worker), before)
+  const results = await Promise.allSettled([a.dispatch(next), b.dispatch(next)])
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1)
   assert.equal(runs.length, 2)
-  assert.equal(runs[1].id, done.saved.threadID)
-  assert.equal(runs[1].input, next.prompt)
-  assert.deepEqual(runs[1].options, runs[0].options)
-  const path = join(process.env.OKASHI_HOME, "workers", worker + ".json")
-  const current = readFileSync(path, "utf8")
-  await assert.rejects(saveWorkerTurn({ ...first.worker, threadID: done.saved.threadID }))
-  assert.equal(readFileSync(path, "utf8"), current)
-  await assert.rejects(watchWorker(a))
-  const owner = results[0].status === "fulfilled" ? watchWorker : other.watchWorker
-  await Promise.all([owner(b), owner({ ...b, cancel: true })])
-  await owner({ ...b, cancel: true })
-  t.mock.timers.tick(60000)
-  assert.equal((await waitWorker(worker, 0)).stillRunning, true)
-  assert.equal(messages.length, 2)
-  const failed = await finish()
+  await runs[1].started.promise
+  assert.equal(runs[1].input.prompt, next.prompt)
+  assert.equal(runs[1].input.sessionID, active.workerSessionID)
+  assert.deepEqual(runs[1].input.effective, active.effective)
+  assert.deepEqual(runs[1].input.profile, runs[0].input.profile)
+  await assert.rejects(saveWorkerTurn(active))
+  const failed = await finish(new WorkerExecutionError("本轮已结束"))
   assert.equal(failed.session, "host_b")
-  assert.equal(failed.saved.status, "failed")
   assert.equal(failed.saved.settlement, "confirmed")
-  assert.equal(failed.saved.threadID, done.saved.threadID)
-  assert.deepEqual(failed.saved.settings, done.saved.settings)
-  assert.ok(failed.saved.error)
-  assert.ok(!JSON.stringify(failed).includes("PRIVATE_ERROR"))
-  assert.equal((await watchWorker(b)).worker.status, "failed")
-  await assert.rejects(watchWorker(a))
-  await assert.rejects(waitWorker(worker, 0))
-  assert.equal(errors.mock.callCount(), 1)
-  const log = errors.mock.calls[0].arguments.join(" ")
-  assert.ok(log.includes(worker))
-  assert.ok(!log.includes("PRIVATE_DELIVERY"))
-
-  t.mock.timers.reset()
-  const legacyFailed = await loadWorker(worker)
-  delete legacyFailed.settlement
-  const writeFixture = (record) => writeFile(path, JSON.stringify(record))
-  await writeFixture(legacyFailed)
-  const oldFailure = readFileSync(path, "utf8")
-  const stale = structuredClone(failed.saved)
-  stale.status = "running"
-  stale.settlement = undefined
-  stale.turns.push({ role: "host", text: "旧快照续派", at: Date.now() })
-  await assert.rejects(claimWorkerTurn(stale))
-  await assert.rejects(dispatch({ worker, prompt: "核对旧失败记录" }))
-  assert.equal(readFileSync(path, "utf8"), oldFailure)
-  assert.equal(runs.length, 2)
-
-  // 隔离夹具还原已确认的失败，验证正常续派，再以成功结果模拟旧 done 记录。
-  await writeFixture(failed.saved)
-  const resumed = await dispatch({ worker, prompt: "确认收尾后复核", hostSessionID: "host_a" })
-  assert.equal(resumed.worker.settlement, undefined)
-  assert.equal(resumed.worker.error, undefined)
-  assert.equal(runs[2].id, failed.saved.threadID)
-  assert.equal((await finish("已确认收尾并复核")).saved.status, "done")
-  const legacy = await loadWorker(worker)
-  delete legacy.harness
-  delete legacy.settings
-  delete legacy.settlement
-  await writeFixture(legacy)
-  const third = await dispatch({ worker, prompt: "复核" })
-  assert.equal(third.worker.opencodeSession, undefined)
-  assert.equal(third.worker.settings, undefined)
-  assert.equal(third.worker.harness, undefined)
-  assert.equal(runs[3].id, done.saved.threadID)
-  assert.equal(runs[3].input, "复核")
-  assert.deepEqual(runs[3].options, {
-    workingDirectory: first.worker.directory,
-    model: "fake-model",
-    sandboxMode: "read-only",
-    approvalPolicy: "on-request",
-    skipGitRepoCheck: false,
-  })
-  await assert.rejects(watchWorker(b))
-  events.emit("finish", "复核完毕")
-  assert.equal((await waitWorker(worker, 2)).reply, "复核完毕")
-  const view = await viewWorker(worker)
-  assert.equal(view.lastPrompt, "复核")
-  assert.equal(view.lastReply, "复核完毕")
-  assert.equal(view.worker.settings, undefined)
-  assert.deepEqual(await recentWorkers(), [view.worker])
-  assert.equal(messages.length, 4)
-
-  view.worker.status = "failed"
-  view.worker.settlement = "confirmed"
-  delete view.worker.threadID
-  await writeFixture(view.worker)
-  await assert.rejects(dispatch({ worker, prompt: "Codex 失败缺少原生 ID，不能静默重建" }))
-  assert.equal(runs.length, 4)
-  view.worker.harness = "opencode"
-  view.worker.settings = { agent: "", model: "" }
-  await writeFixture(view.worker)
-  await assert.rejects(dispatch({ worker, prompt: "核对缺少原生 ID 的失败记录" }))
-  view.worker.harness = "unknown"
-  await writeFixture(view.worker)
-  await assert.rejects(dispatch({ worker, prompt: "核对未知 Harness 记录" }))
+  assert.ok(!JSON.stringify(errors.mock.calls).includes("PRIVATE_DELIVERY"))
+  assert.equal((await a.dispatch(next)).worker.settlement, undefined)
+  assert.equal((await finish("完成")).saved.status, "done")
 })
 
-test("执行超时持久阻断续派，迟到事件不改写终态或另建力工的结果", async (t) => {
-  const { events, messages, runs, finish } = await fixture(t)
-  await writeFile(process.env.OKASHI_CONFIG, "[worker_agent]\nturn_timeout_seconds = 1\n")
+test("超时等待原生收尾，未确认及旧记录在锁内仍拒绝续派，迟到事件不能改写", async (t) => {
+  const { host, create, config, runs, finish, raw, path } = await fixture(t)
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const started = once(events, "started")
-  const first = await dispatch({ directory: "E:/fake/project", prompt: "检查", hostSessionID: "host_a" })
-  await started
-  const a = { worker: first.worker.id, hostSessionID: "host_a" }
-  await watchWorker({ ...a, afterSeconds: 2 })
-  const sent = once(events, "sent")
+  config.turn_timeout_seconds = 1
+  const a = host(),
+    b = host()
+  const {
+    worker: { id },
+  } = await a.dispatch(create)
+  await runs[0].started.promise
   t.mock.timers.tick(1000)
-  await sent
-  assert.equal(runs[0].signal.aborted, true)
-  assert.equal(messages[0].saved.status, "failed")
-  assert.equal(messages[0].saved.settlement, "unconfirmed")
-  assert.equal(messages[0].saved.threadID, "thread_1")
-  assert.ok(messages[0].saved.error)
-  assert.ok(messages[0].text.includes(messages[0].saved.error))
-  const path = join(process.env.OKASHI_HOME, "workers", a.worker + ".json")
-  const timedOut = readFileSync(path, "utf8")
-  t.mock.timers.tick(1000)
-  await assert.rejects(dispatch({ ...a, prompt: "核对已执行的操作" }))
-  const candidate = structuredClone(messages[0].saved)
-  candidate.status = "running"
-  candidate.settlement = undefined
-  candidate.turns.push({ role: "host", text: "不能绕过磁盘收尾状态", at: Date.now() })
-  await assert.rejects(claimWorkerTurn(candidate))
+  assert.ok(runs[0].input.signal.aborted)
+  assert.equal((await loadWorker(id)).status, "running")
+  const report = await finish(new Error("PRIVATE_STDERR"))
+  assert.ok(!JSON.stringify(report).includes("PRIVATE_"))
+  assert.equal(report.saved.settlement, "unconfirmed")
+  assert.equal((await b.viewWorker(id)).lastReply, undefined)
+  const old = raw(id)
+  const next = { worker: id, prompt: "不得重投" }
+  await assert.rejects(b.dispatch(next))
+  await assert.rejects(b.waitWorker(id, 0))
+  await assert.rejects(runs[0].input.onSession("late"))
+  assert.equal(raw(id), old)
+  const stale = {
+    ...report.saved,
+    status: "running",
+    settlement: undefined,
+    turns: [...report.saved.turns, { role: "host", text: next.prompt, at: 42 }],
+  }
+  await assert.rejects(claimWorkerTurn(stale))
+  for (const status of ["done", "failed", "running"]) {
+    const legacy = {
+      id,
+      status,
+      title: "旧记录",
+      directory: create.directory,
+      threadID: "old",
+      turns: report.saved.turns,
+    }
+    await writeFile(path(id), JSON.stringify(legacy))
+    assert.equal((await b.viewWorker(id)).worker.threadID, "old")
+    await assert.rejects(b.dispatch(next))
+    await assert.rejects(claimWorkerTurn(stale))
+    assert.equal(raw(id), JSON.stringify(legacy))
+  }
   assert.equal(runs.length, 1)
-  const freshStarted = once(events, "started")
-  const fresh = await dispatch({
-    directory: first.worker.directory,
-    prompt: "独立核对已有操作",
-    hostSessionID: "host_a",
-  })
-  await freshStarted
-  assert.notEqual(runs[1].threadID, runs[0].threadID)
-  const done = await finish("已核对")
-  assert.equal(done.saved.id, fresh.worker.id)
-  assert.equal(done.saved.status, "done")
-  assert.equal(done.saved.error, undefined)
-  assert.equal((await waitWorker(fresh.worker.id, 0)).reply, "已核对")
-  await assert.rejects(waitWorker(a.worker, 0))
-  assert.equal(readFileSync(path, "utf8"), timedOut)
-  assert.equal(messages.length, 2)
 })
 
-test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给安全提示且不猜测未知错误", async (t) => {
-  let identityGate
-  const { messages, events, runs, finish } = await fixture(t, () => identityGate)
-  const create = {
-    directory: "E:/fake/project",
-    prompt: "检查",
-    hostSessionID: "host_a",
-    harness: "codex",
-    model: "chosen-model",
-  }
-  const started = once(events, "started")
-  const { worker } = await dispatch(create)
-  await started
-  assert.equal(worker.settings.model, "chosen-model")
-  assert.deepEqual(runs[0].options, {
-    workingDirectory: create.directory,
-    model: "chosen-model",
-    sandboxMode: "workspace-write",
-    approvalPolicy: "never",
-    skipGitRepoCheck: true,
-  })
-  // 用同名目录阻止写入终态临时文件，保留磁盘上的运行记录。
-  await mkdir(join(process.env.OKASHI_HOME, "workers", worker.id + ".json.tmp"))
-  const done = await finish("检查完成\nAuthorization: Basic PRIVATE_AUTH")
-  assert.equal(messages.length, 1)
-  assert.equal(done.session, "host_a")
+test("写入失败不重投，保留外部锁和临时目录，通知仍带会话身份", async (t) => {
+  const { host, create, runs, executor, events, finish, messages, path, raw } = await fixture(t)
+  const a = host()
+  const { worker } = await a.dispatch(create)
+  await runs[0].started.promise
+  const file = path(worker.id)
+  await mkdir(file + ".tmp")
+  const done = await finish("完成\nAuthorization: Basic PRIVATE_AUTH")
   assert.equal(done.saved.status, "running")
-  assert.ok(done.text.includes("检查完成"))
   assert.ok(!done.text.includes("PRIVATE_AUTH"))
-  assert.equal((await stat(join(process.env.OKASHI_HOME, "workers", worker.id + ".json.tmp"))).isDirectory(), true)
-  await assert.rejects(dispatch({ worker: worker.id, prompt: "未保存终态不能重做" }))
-
-  const failures = [
-    new Error("PRIVATE_STDERR: model_not_found 只是命令输出，无法判断模型状态"),
-    Object.assign(new Error("PRIVATE_BINARY"), { code: "ENOENT", syscall: "spawn codex" }),
-    [modelErrorEvent, { type: "turn.failed", error: { message: "PRIVATE_FAILURE" } }],
-    [modelErrorEvent],
-    // 部分正文后的流错误即使正常 EOF，也不能作为成功回复交付。
-    [{ type: "item.completed", item: { type: "agent_message", text: "PRIVATE_PARTIAL_REPLY" } }, modelErrorEvent],
-  ]
-  const reasons = []
-  for (const failure of failures) {
-    const dispatched = await dispatch(create)
-    const reported = await finish(failure)
-    assert.equal(reported.saved.status, "failed")
-    assert.equal(reported.saved.settlement, failure instanceof Error ? "unconfirmed" : "confirmed")
-    assert.equal(reported.session, "host_a")
-    assert.ok(!JSON.stringify(reported).includes("PRIVATE_"))
-    const view = await viewWorker(dispatched.worker.id)
-    assert.equal(view.worker.error, reported.saved.error)
-    assert.equal(view.lastReply, undefined)
-    reasons.push(reported.saved.error)
-  }
-  assert.equal(new Set(reasons).size, 3)
-  assert.equal(reasons.at(-1), reasons.at(-2))
-
-  const saved = messages.at(-1).saved
-  const directory = join(process.env.OKASHI_HOME, "workers")
-  const path = join(directory, saved.id + ".json")
-  const beforeFailure = readFileSync(path, "utf8")
-  await assert.rejects(createWorker(saved))
-  assert.equal(readFileSync(path, "utf8"), beforeFailure)
-  const invalid = { ...saved, id: "w_00000000", extra: 1n }
+  assert.ok(done.text.includes(runs[0].id))
+  assert.ok((await stat(file + ".tmp")).isDirectory())
+  await assert.rejects(a.dispatch({ worker: worker.id, prompt: "未保存终态不能重做" }))
+  const original = raw(worker.id)
+  await assert.rejects(createWorker(worker))
+  assert.equal(raw(worker.id), original)
+  const invalid = { ...worker, id: "w_00000000", extra: 1n }
   await assert.rejects(createWorker(invalid), TypeError)
-  const files = await readdir(directory)
-  assert.ok(!files.some((file) => file.startsWith(invalid.id)))
-  const lock = path + ".dispatch"
-  await writeFile(lock, "PRIVATE_LOCK", { flag: "wx" })
-  await assert.rejects(createWorker(saved))
-  assert.equal(readFileSync(lock, "utf8"), "PRIVATE_LOCK")
-  await rm(lock)
-
-  let releaseIdentity
-  identityGate = new Promise((resolve) => {
-    releaseIdentity = resolve
-  })
-  const count = runs.length
-  const blocked = await dispatch(create)
-  const foreign = join(directory, blocked.worker.id + ".json.tmp")
-  await mkdir(foreign)
+  assert.ok(!(await readdir(join(create.directory, "workers"))).some((f) => f.startsWith(invalid.id)))
+  await writeFile(file + ".dispatch", "foreign", { flag: "wx" })
+  await assert.rejects(createWorker(worker))
+  assert.equal(readFileSync(file + ".dispatch", "utf8"), "foreign")
+  const gate = Promise.withResolvers()
+  executor.gate = gate.promise
+  const blocked = await a.dispatch(create)
+  await mkdir(path(blocked.worker.id) + ".tmp")
   const sent = once(events, "sent")
-  releaseIdentity()
+  gate.resolve()
   await sent
-  const checkpointFailure = messages.at(-1)
-  assert.equal(checkpointFailure.saved.status, "running")
-  assert.equal(checkpointFailure.saved.threadID, undefined)
-  assert.equal(runs.at(-1).signal.aborted, true)
-  assert.ok(checkpointFailure.text.includes(runs.at(-1).threadID))
-  assert.equal((await stat(foreign)).isDirectory(), true)
-  await assert.rejects(dispatch({ worker: blocked.worker.id, prompt: "检查点失败不能重投" }))
-  assert.equal(runs.length, count + 1)
+  assert.equal(messages.at(-1).saved.workerSessionID, undefined)
+  assert.ok(messages.at(-1).text.includes(runs[1].id))
+  assert.equal(runs.length, 2)
 })

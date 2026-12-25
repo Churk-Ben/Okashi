@@ -2,9 +2,9 @@
 
 import { randomBytes } from "node:crypto"
 import { join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { home } from "../infra/paths.js"
 import { readRecord, readRecords, withFileLock, writeRecord } from "../infra/records.js"
-import type { WorkerHarness, WorkerSettings, OpenCodeWorkerSettings } from "../worker/api.js"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
@@ -39,16 +39,16 @@ export interface Worker {
   title: string
   /** worker 干活的项目目录。 */
   directory: string
-  /** 缺省为 Codex，用于读取旧记录。 */
-  harness?: WorkerHarness
-  /** Codex 原生线程 ID，收到线程事件后写入。 */
+  /** 旧记录没有协议标记，只读展示，不能作为 ACP 会话恢复。 */
+  protocol?: "acp"
+  harness?: string
   threadID?: string
-  /** OpenCode 力工的原生会话，与通知宿主会话分开保存。 */
-  workerSessionID?: string
-  /** 仅绑定最近一次派活的宿主会话，续派时重新取值。 */
   opencodeSession?: string
-  /** 创建时的设置快照；旧 Codex 记录没有就按当前配置。 */
-  settings?: WorkerSettings | OpenCodeWorkerSettings
+  workerSessionID?: string
+  hostSessionID?: string
+  /** 仅存配置摘要和所选模型，执行命令始终从本机已启用档案读取。 */
+  settings?: { model: string; profileDigest?: string }
+  effective?: Record<string, string>
   status: WorkerStatus
   /** 仅记录失败轮次的收尾结果；旧失败缺省视为未确认，不允许续派。 */
   settlement?: "confirmed" | "unconfirmed"
@@ -200,9 +200,12 @@ export function workerResumeBlocker(worker: Worker): string | undefined {
   if (worker.status === "running") return "本轮仍在执行或收尾，不可抢占；请用 worker_status 核对"
   if (worker.settlement === "unconfirmed" || (worker.status === "failed" && worker.settlement !== "confirmed"))
     return "本轮收尾未确认，仅可查询，不能续派；请先核实原生会话与已有执行结果，再新建力工"
-  const sessionID = worker.harness === "opencode" ? worker.workerSessionID : worker.threadID
+  if (worker.protocol !== "acp") return "旧 SDK/HTTP 力工记录仅可查询；请核实原执行后用 v2 ACP 档案新建力工"
+  const sessionID = worker.workerSessionID
   if (typeof sessionID !== "string" || !sessionID.trim())
     return "力工缺少原生会话 ID，不能安全续派；请先核实原会话与已有执行结果，再新建力工"
+  if (!worker.harness || !worker.settings?.profileDigest || !worker.effective)
+    return "缺少 ACP 档案或实际会话设置，不能安全续派；请核实后另建力工"
   return undefined
 }
 
@@ -223,6 +226,8 @@ export async function saveWorkerTurn(worker: Worker): Promise<void> {
     const actual = previous?.turns[index]
     if (
       !previous ||
+      previous.protocol !== "acp" ||
+      worker.protocol !== "acp" ||
       previous.status !== "running" ||
       previous.turns.findLastIndex((turn) => turn.role === "host") !== index ||
       !expected ||
@@ -242,7 +247,14 @@ export async function claimWorkerTurn(worker: Worker): Promise<void> {
     if (!previous) throw new Error(`没有这个力工：${worker.id}`)
     const blocker = workerResumeBlocker(previous)
     if (blocker) throw new Error(blocker)
-    if (previous.turns.length !== worker.turns.length - 1)
+    if (
+      previous.turns.length !== worker.turns.length - 1 ||
+      previous.directory !== worker.directory ||
+      previous.harness !== worker.harness ||
+      previous.workerSessionID !== worker.workerSessionID ||
+      !isDeepStrictEqual(previous.settings, worker.settings) ||
+      !isDeepStrictEqual(previous.effective, worker.effective)
+    )
       throw new Error(`力工 ${worker.id} 的轮次已变化，请用 worker_status 核对`)
     worker.settlement = undefined
     await writeLockedRecord("workers", path, worker)
