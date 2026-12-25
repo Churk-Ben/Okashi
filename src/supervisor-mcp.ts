@@ -79,7 +79,9 @@ server.registerTool(
   {
     title: "回答 host 的提问",
     description:
-      "回答 host 通过 supervisor_ask 提出的问题：带上询问 id 和你的答复。答复会落盘，并直接往 host 会话投 trigger。",
+      "回答 host 通过 supervisor_ask 提出的问题：首个成功落盘的答复生效，随后尝试唤醒 host。" +
+      "答复去除首尾空白后，相同答复重试只返回已保存内容，不重复唤醒，也不确认此前投递状态；" +
+      "不同答复会报冲突，需要更正请用 okashi_delegate 带原 task 另行转达。host 未收到通知时可用 supervisor_wait 取回。",
     inputSchema: {
       question: z.string().describe("询问 id（okashi_wait 或自动唤醒消息里返回的 q_ 开头那个）"),
       answer: z.string().describe("给 host 的答复：结论、限制、或要不要等挼挼确认"),
@@ -87,7 +89,12 @@ server.registerTool(
   },
   async ({ question, answer }) => {
     try {
-      const { question: done, triggered, triggerError } = await answerQuestion(question, answer)
+      const { question: done, triggered, triggerError, alreadyAnswered } = await answerQuestion(question, answer)
+      if (alreadyAnswered)
+        return text(
+          `询问 ${done.id} 已保存相同答复：\n${done.answer}\n` +
+            "本次未重复唤醒 host，此前投递状态未确认；host 可以用 supervisor_wait 取回已保存答复。",
+        )
       const lines = [`已记下对询问 ${done.id} 的答复。`]
       if (triggerError) {
         lines.push(`但自动唤醒 host 没成功：${triggerError}。答复已落盘，host 可以用 supervisor_wait 取回。`)

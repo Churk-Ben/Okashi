@@ -204,7 +204,7 @@ function renderAsk(result: AskResult, supervisorLabel: string): string {
   if (answer !== undefined) return `询问 ${question.id} 已答复：\n${answer}`
   if (triggerError)
     return `询问 ${question.id} 已落盘，但自动唤醒门户失败：${triggerError}。门户可用 okashi_wait 取到问题，你可以用 supervisor_wait 等答复。`
-  return `询问 ${question.id} 待 ${supervisorLabel}（父会话 ${question.supervisorSession}）答复。答复后会自动唤醒你，也可以用 supervisor_wait 等答复。`
+  return `询问 ${question.id} 待 ${supervisorLabel}（父会话 ${question.supervisorSession}）答复。首个答复保存后会尝试唤醒你；未收到通知时用 supervisor_wait 取回，同答重试不会再次唤醒。`
 }
 
 function opencodeSessionOf(extra: unknown): string | undefined {
@@ -248,7 +248,7 @@ server.registerTool(
     title: "问 supervisor",
     description:
       "向门户确认重大决策、需求或方案中的歧义，以及超出授权、影响目标或限制的事项。写清问题、影响和必要上下文；授权内的小决策自主判断。" +
-      "问题落盘并投递后立即返回询问 ID，答复会自动唤醒你，也可用 supervisor_wait 等待。确认前暂停相关实施，可继续其他工作；门户仍待用户确认时继续等待。" +
+      "问题落盘并投递后立即返回询问 ID，首个答复保存后尝试唤醒你；未收到通知时用 supervisor_wait 取回，同答重试不会再次唤醒。确认前暂停相关实施，可继续其他工作；门户仍待用户确认时继续等待。" +
       "无门户直接指挥时向用户确认。",
     inputSchema: {
       question: z.string().describe("要问 supervisor 的具体问题，带上判断需要的最小上下文"),
@@ -274,7 +274,7 @@ server.registerTool(
   {
     title: "等 supervisor 回话",
     description:
-      "等某个 supervisor_ask 询问的答复，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回；平时不用它，门户答复会自动唤醒你。",
+      "等某个 supervisor_ask 询问的答复，最多 wait_seconds 秒（默认 60）。已经回过的就直接返回；门户首次保存答复后会尝试唤醒你，未收到通知时可主动取回。",
     inputSchema: {
       question: z.string().describe("询问 id（supervisor_ask 返回的 q_ 开头那个）"),
       wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
