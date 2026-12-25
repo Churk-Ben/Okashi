@@ -1,0 +1,48 @@
+name: 版本回传检查
+
+on:
+  pull_request:
+    branches: [nightly, dev]
+  push:
+    branches: [nightly, dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm build
+
+      # 发布准备先进入 main，回传前只提示，不阻断发版。
+      - name: 对照 main 的包版本和发布说明
+        shell: bash
+        run: |
+          version() {
+            git show "$1:package.json" | node -p "JSON.parse(require('node:fs').readFileSync(0,'utf8')).version"
+          }
+          main_version=$(version origin/main)
+          node dist/cli.js check-release "v$main_version"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            for branch in dev nightly; do
+              if [[ "$(version origin/$branch)" != "$main_version" ]] || ! git diff --quiet origin/main "origin/$branch" -- CHANGELOG/releases; then
+                echo "::warning::请将 main 的包版本与发布说明回传到 $branch"
+              fi
+            done
+          else
+            git diff --exit-code origin/main HEAD -- CHANGELOG/releases
+          fi
