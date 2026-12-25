@@ -9,11 +9,13 @@ import {
   listWorkers,
   loadWorker,
   newWorker,
-  saveWorker,
+  createWorker,
+  saveWorkerTurn,
+  workerResumeBlocker,
   type Worker,
   type WorkerHarness,
 } from "./store.js"
-import { WorkerProviderError, type WorkerEvent } from "./worker-provider.js"
+import { WorkerProviderError, type WorkerEventHandler } from "./worker-provider.js"
 
 export interface DispatchInput {
   /** 派给 worker 的活：调查、实现、验证或审查，写清楚范围和限制。 */
@@ -73,7 +75,8 @@ const running = new Map<string, RunningTurn>()
 function notify(turn: RunningTurn, message: string): void {
   const { id, opencodeSession } = turn.worker
   if (!opencodeSession) return
-  const text = `Okashi 力工 ${id} 第 ${turn.number} 轮（派活时间 ${turn.startedAt}，自动通知，请宿主核对）：\n${message}`
+  const sessionID = turn.worker.harness === "opencode" ? turn.worker.workerSessionID : turn.worker.threadID
+  const text = `Okashi 力工 ${id} 第 ${turn.number} 轮（派活时间 ${turn.startedAt}，原生会话 ${sessionID ?? "尚未取得"}，自动通知，请宿主核对）：\n${message}`
   // 投递异常可能含服务端返回的敏感信息，只记录力工和轮次。
   void triggerHost({ sessionID: opencodeSession }, text).catch(() => {
     console.error(`力工 ${id} 第 ${turn.number} 轮通知投递失败`)
@@ -101,18 +104,35 @@ async function execute(turn: RunningTurn, prompt: string, config: Config) {
   const controller = new AbortController()
   let timer: NodeJS.Timeout | undefined
   let run: Promise<string> | undefined
+  let checkpoint: Promise<void> | undefined
+  let acceptingEvents = true
+  let timedOut = false
   let message: string
   try {
-    const onEvent = (event: WorkerEvent) => {
-      if (controller.signal.aborted && harness === "codex") return
+    const onEvent: WorkerEventHandler = (event) => {
+      if (!acceptingEvents || running.get(worker.id) !== turn || (controller.signal.aborted && harness === "codex"))
+        return
+      turn.lastEvent = { type: event.type, at: Date.now() }
       if (event.sessionID !== undefined) {
+        const previous = harness === "opencode" ? worker.workerSessionID : worker.threadID
+        if (previous === event.sessionID) return
+        if (previous !== undefined)
+          throw new WorkerProviderError("力工原生会话 ID 已变化，请先核实原会话与已有执行结果，再新建力工", true)
         if (harness === "opencode") {
           if (event.sessionID === worker.opencodeSession)
             throw new WorkerProviderError("OpenCode 力工会话不能与派活宿主会话相同")
           worker.workerSessionID = event.sessionID
         } else worker.threadID = event.sessionID
+        // 检查点保存独立快照，收尾必须等它结束；不得把 running 迟写到终态或续派之后。
+        checkpoint = saveWorkerTurn(structuredClone(worker)).catch(() => {
+          if (harness === "codex") controller.abort()
+          throw new WorkerProviderError(
+            `${name} 原生会话 ID 保存失败，请先核实记录、原生会话与已有执行结果`,
+            harness === "codex",
+          )
+        })
+        return checkpoint
       }
-      turn.lastEvent = { type: event.type, at: Date.now() }
     }
     const input = {
       directory: worker.directory,
@@ -135,37 +155,55 @@ async function execute(turn: RunningTurn, prompt: string, config: Config) {
             run,
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => {
+                timedOut = true
                 controller.abort()
                 reject(controller.signal.reason)
               }, timeoutSeconds * 1000)
             }),
           ])
         : await run
+    acceptingEvents = false
     const safeReply = redactReply(reply)
     worker.turns.push({ role: "worker", text: safeReply, at: Date.now() })
     worker.status = "done"
     message = `已完成，请验收。力工回话：\n${safeReply}`
   } catch (error) {
     // OpenCode 的中止请求可能晚到，清理结束前保持 running，防止影响续派轮次。
-    if (controller.signal.aborted && harness === "opencode") await run?.catch(() => {})
+    let cleanupUnconfirmed = error instanceof WorkerProviderError ? error.cleanupUnconfirmed : run !== undefined
+    if (timedOut && harness === "opencode") {
+      try {
+        await run
+        cleanupUnconfirmed = false
+      } catch (runError) {
+        error = runError
+        cleanupUnconfirmed = !(runError instanceof WorkerProviderError) || runError.cleanupUnconfirmed
+      }
+    }
+    worker.settlement = (timedOut && harness === "codex") || cleanupUnconfirmed ? "unconfirmed" : "confirmed"
     // 原始异常可能包含整段 stderr、命令或认证信息，只信任 Provider 的预设提示。
-    worker.error = controller.signal.aborted
-      ? harness === "opencode"
-        ? `OpenCode 执行超时（${timeoutSeconds} 秒），已停止等待，原生执行和中断状态未确认，请先核实原会话与已有执行结果`
-        : `Codex 执行超时（${timeoutSeconds} 秒），已请求中止，请先核实执行结果`
-      : error instanceof WorkerProviderError
-        ? error.message
-        : `${name} 执行失败，请核实执行结果`
+    const detail = error instanceof WorkerProviderError ? error.message : `${name} 执行失败，请核实执行结果`
+    worker.error = timedOut ? `${name} 执行超时（${timeoutSeconds} 秒），已停止等待。${detail}` : detail
     worker.status = "failed"
-    message = worker.error
+    message = `${worker.error}\n收尾状态：${worker.settlement === "confirmed" ? "已确认" : "未确认"}。${workerResumeBlocker(worker) ?? "请先核实已有执行结果，再决定是否续派"}`
   } finally {
+    acceptingEvents = false
     clearTimeout(timer)
     clearTimeout(turn.reminder)
   }
-  turn.saving = saveWorker(worker).catch(() => {
+  turn.saving = (async () => {
+    await checkpoint?.catch(() => {})
+    // 只补写本轮终态一次；保存失败不能触发原生任务重投，也不能越过最新轮次检查。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await saveWorkerTurn(worker)
+        return
+      } catch {
+        // 两次都失败后仍通知安全诊断，磁盘上的 running 继续阻断续派。
+      }
+    }
     message = `警告：终态保存失败，磁盘可能仍显示运行中，请核对后再处理。\n${message}`
     console.error(`力工 ${worker.id} 第 ${turn.number} 轮终态保存失败`)
-  })
+  })()
   await turn.saving
   if (running.get(worker.id) === turn) running.delete(worker.id)
   notify(turn, message)
@@ -195,9 +233,8 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
       throw new Error("续派不能传 harness 或 model，请沿用原力工；需要更换时新建力工")
     worker = await requireWorker(input.worker)
     harness = requireHarness(worker.harness === undefined ? "codex" : worker.harness)
-    if (worker.status === "running") throw new Error(`力工 ${worker.id} 还在干活，等它这一轮结束再派`)
-    if (harness === "opencode" && (typeof worker.workerSessionID !== "string" || !worker.workerSessionID.trim()))
-      throw new Error("OpenCode 力工缺少原生会话 ID，无法安全续派；请先核实原会话与执行结果，再新建力工")
+    const blocker = workerResumeBlocker(worker)
+    if (blocker) throw new Error(blocker)
   } else {
     harness = requireHarness(input.harness === undefined ? workerConfig.backend : input.harness)
     if (!input.directory) throw new Error("新力工需要 directory：worker（劳务派遣）在哪个项目目录干活")
@@ -224,8 +261,9 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   worker.opencodeSession = hostSessionID
   worker.status = "running"
   worker.error = undefined
+  worker.settlement = undefined
   if (input.worker) await claimWorkerTurn(worker)
-  else await saveWorker(worker)
+  else await createWorker(worker)
 
   // 返回独立的派活快照，后台终态写入不能改变已经交付的结果。
   const turn: RunningTurn = {
@@ -293,7 +331,10 @@ export async function waitWorker(workerID: string, waitSeconds?: number): Promis
         throw new Error("力工已续派，请用 worker_status 核对当前轮次")
     }
   }
-  if (worker.status === "failed") throw new Error(`worker 这轮失败了：${worker.error ?? "未知错误"}`)
+  if (worker.status === "failed")
+    throw new Error(
+      `worker 这轮失败了：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
+    )
   return result(worker)
 }
 

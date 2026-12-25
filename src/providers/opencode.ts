@@ -18,7 +18,7 @@ import {
   WorkerProviderError,
   type WorkerProvider,
   type WorkerRunInput,
-  type WorkerEvent,
+  type WorkerEventHandler,
 } from "../core/worker-provider.js"
 
 const errors = {
@@ -34,18 +34,17 @@ const errors = {
   unknown: "无法确认 OpenCode 本轮执行结果，请核对原会话；不会自动重试或重做",
   empty: "OpenCode 本轮已结束但没有可交付正文，请核对原会话后再派活",
   cancelled: "OpenCode 本轮已停止等待并完成清理，请核对已有执行结果后再派活",
-  unsettled: "OpenCode 本轮执行或清理状态不明，已阻止本进程续派；请先核对原会话",
+  unsettled: "OpenCode 本轮执行或清理状态不明，不能续派；请先核对原会话",
 } as const
 
 const unsettled = new Set<string>()
 const running = new Set<string>()
 const requestSignal = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-function fail(message: string): never {
-  throw new WorkerProviderError(message)
+function fail(message: string, cleanupUnconfirmed = false): never {
+  throw new WorkerProviderError(message, cleanupUnconfirmed)
 }
 
 type Input = WorkerRunInput<OpenCodeWorkerSettings>
-type OnEvent = (event: WorkerEvent) => void
 interface Options {
   agent?: string
   model?: ModelRef
@@ -137,6 +136,8 @@ async function readMessages(
 }
 
 const control = (message: OpenCodeMessage) => ["agent-switched", "model-switched"].includes(message.type)
+const confirmedIdle = (message?: OpenCodeMessage) =>
+  message?.type === "idle" && ["succeeded", "failed", "interrupted"].includes(message.outcome ?? "")
 const foreign = (message: OpenCodeMessage) =>
   control(message) || ["user", "synthetic", "shell", "location-switched"].includes(message.type)
 const ownInput = (turn: Turn, message?: OpenCodeMessage) =>
@@ -176,29 +177,36 @@ function checkSessionID(id: unknown, hostSessionID?: string): asserts id is stri
   if (typeof id !== "string" || !id.startsWith("ses_") || id.length <= 4 || id === hostSessionID) fail(errors.session)
 }
 
-async function prepare(input: Input, onEvent: OnEvent): Promise<Turn> {
+async function prepare(input: Input, onEvent: WorkerEventHandler): Promise<Turn> {
   const { directory, settings, signal, hostSessionID } = input
   let sessionID = input.sessionID
-  signal.throwIfAborted()
-  if (sessionID !== undefined) checkSessionID(sessionID, hostSessionID)
-  if (sessionID && unsettled.has(sessionID)) fail(errors.unsettled)
-  if (settings.model && !isModelRef(settings.model)) fail(errors.options)
-  const requested = { agent: settings.agent || undefined, model: parseModelRef(settings.model) }
-  const oc = await OpenCode.connect(requested)
-  let created: Ownership | undefined
-  if (sessionID === undefined) {
-    await checkAvailable(oc, directory, requested, signal)
-    created = { ...settings, version: 1, nonce: randomUUID().replaceAll("-", "") }
-    sessionID = await oc.createSession(directory, "Okashi 力工", {
-      signal: requestSignal(signal),
-      metadata: { okashiWorker: created },
-    })
-    checkSessionID(sessionID, hostSessionID)
-    onEvent({ type: "session.created", sessionID })
-  }
-  if (running.has(sessionID)) fail(errors.busy)
-  running.add(sessionID)
+  let claimed = false
+  let cleanupConfirmed = sessionID === undefined
   try {
+    signal.throwIfAborted()
+    if (sessionID !== undefined) checkSessionID(sessionID, hostSessionID)
+    if (sessionID && unsettled.has(sessionID)) fail(errors.unsettled, true)
+    if (settings.model && !isModelRef(settings.model)) fail(errors.options)
+    const requested = { agent: settings.agent || undefined, model: parseModelRef(settings.model) }
+    const oc = await OpenCode.connect(requested)
+    let created: Ownership | undefined
+    if (sessionID === undefined) {
+      await checkAvailable(oc, directory, requested, signal)
+      created = { ...settings, version: 1, nonce: randomUUID().replaceAll("-", "") }
+      sessionID = await oc.createSession(directory, "Okashi 力工", {
+        signal: requestSignal(signal),
+        metadata: { okashiWorker: created },
+      })
+      checkSessionID(sessionID, hostSessionID)
+      // 首次原生 ID 保存成功后才允许继续；检查点期间的取消仍禁止投递。
+      await onEvent({ type: "session.created", sessionID })
+      signal.throwIfAborted()
+    }
+    // 已有原生会话须核对归属、历史和活动，不能把准备失败当作收尾完成。
+    cleanupConfirmed = false
+    if (running.has(sessionID)) fail(errors.busy)
+    running.add(sessionID)
+    claimed = true
     const [session, history] = await Promise.all([
       oc.getSession(sessionID, requestSignal(signal)),
       readMessages(oc, sessionID, signal, (message) => message.type === "user"),
@@ -210,6 +218,7 @@ async function prepare(input: Input, onEvent: OnEvent): Promise<Turn> {
     if (history.length && (previousInput?.type !== "user" || previousInput.metadata?.okashiWorker !== owner.nonce))
       fail(errors.changed)
     if (history.length && (idle < 0 || !history.slice(0, idle).every(control))) fail(errors.busy)
+    if (history.length && !confirmedIdle(history[idle])) fail(errors.unknown)
     const previous = history.find((message) => message.type === "assistant")
     if (previous && (!validModel(previous.model) || !previous.agent)) fail(errors.unknown)
     const expected = {
@@ -245,13 +254,13 @@ async function prepare(input: Input, onEvent: OnEvent): Promise<Turn> {
       ended: false,
     }
   } catch (error) {
-    running.delete(sessionID)
-    throw error
+    if (claimed && sessionID) running.delete(sessionID)
+    return reportError(error, signal, false, !cleanupConfirmed)
   }
 }
 
 /** wait 可能在任务启动前返回空闲，必须等到本轮输入之后的原生 idle。 */
-async function waitForTurn(turn: Turn, onEvent: OnEvent): Promise<OpenCodeMessage[]> {
+async function waitForTurn(turn: Turn, onEvent: WorkerEventHandler): Promise<OpenCodeMessage[]> {
   const { oc, sessionID, signal } = turn
   while (true) {
     signal.throwIfAborted()
@@ -272,7 +281,7 @@ async function waitForTurn(turn: Turn, onEvent: OnEvent): Promise<OpenCodeMessag
       if (!ownInput(turn, messages.pop())) fail(errors.unknown)
       if (messages.some(foreign)) fail(errors.changed)
       if (messages[0]?.type === "idle" && messages.filter((message) => message.type === "idle").length === 1) {
-        if (!["succeeded", "failed", "interrupted"].includes(messages[0].outcome ?? "")) fail(errors.unknown)
+        if (!confirmedIdle(messages[0])) fail(errors.unknown)
         turn.ended = true
         return messages
       }
@@ -347,7 +356,12 @@ async function cleanup(turn: Turn): Promise<boolean> {
       )
     }
     if (!ownInput(turn, input) || messages.some(foreign)) return false
-    if (messages.some((message) => message.type === "idle")) return !pending || !state.busy
+    if (messages.some((message) => message.type === "idle"))
+      return (
+        confirmedIdle(messages[0]) &&
+        messages.filter((message) => message.type === "idle").length === 1 &&
+        (!pending || !state.busy)
+      )
     if (!state.busy || !Number.isFinite(state.session.time?.busy)) return false
     const current = await oc.getSession(sessionID, signal)
     if (
@@ -366,22 +380,25 @@ async function cleanup(turn: Turn): Promise<boolean> {
   }
 }
 
-function reportError(error: unknown, signal: AbortSignal, submitted: boolean): never {
-  if (error instanceof WorkerProviderError) throw error
+function reportError(error: unknown, signal: AbortSignal, submitted: boolean, cleanupUnconfirmed = false): never {
+  if (error instanceof WorkerProviderError) {
+    if (cleanupUnconfirmed && !error.cleanupUnconfirmed) fail(error.message, true)
+    throw error
+  }
   if (error instanceof OpenCodeRequestError) {
-    if (error.status === 401 || error.status === 403) fail(errors.permission)
-    if (error.errorType === "SessionNotFoundError") fail(errors.session)
-    if (error.errorType === "SessionBusyError") fail(errors.busy)
+    if (error.status === 401 || error.status === 403) fail(errors.permission, cleanupUnconfirmed)
+    if (error.errorType === "SessionNotFoundError") fail(errors.session, cleanupUnconfirmed)
+    if (error.errorType === "SessionBusyError") fail(errors.busy, cleanupUnconfirmed)
     if (
       ["AgentNotFoundError", "ProviderNotFoundError", "ModelNotFoundError", "UnsupportedModelError"].includes(
         error.errorType ?? "",
       )
     )
-      fail(errors.options)
-    if (error.status === 400 || error.status === 409) fail(errors.rejected)
+      fail(errors.options, cleanupUnconfirmed)
+    if (error.status === 400 || error.status === 409) fail(errors.rejected, cleanupUnconfirmed)
   }
-  if (signal.aborted) fail(errors.cancelled)
-  return fail(submitted ? errors.unknown : errors.service)
+  if (signal.aborted) fail(cleanupUnconfirmed ? errors.unsettled : errors.cancelled, cleanupUnconfirmed)
+  return fail(submitted ? errors.unknown : errors.service, cleanupUnconfirmed)
 }
 
 export const opencodeWorkerProvider: WorkerProvider<OpenCodeWorkerSettings> = {
@@ -414,7 +431,7 @@ export const opencodeWorkerProvider: WorkerProvider<OpenCodeWorkerSettings> = {
         phase === "submit" && error instanceof OpenCodeRequestError && [400, 401, 403, 404, 409].includes(error.status)
       if (turn && phase !== "prepare" && !turn.ended && !refused && !(await cleanup(turn))) {
         unsettled.add(turn.sessionID)
-        fail(errors.unsettled)
+        fail(errors.unsettled, true)
       }
       return reportError(error, input.signal, phase !== "prepare")
     } finally {

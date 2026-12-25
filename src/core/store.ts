@@ -1,7 +1,7 @@
 /** 本地记录：任务（supervisor ↔ host）和力工（host ↔ worker），各存一类 JSON 文件。 */
 
 import { randomBytes } from "node:crypto"
-import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -65,6 +65,8 @@ export interface Worker {
   /** 创建时的设置快照；旧 Codex 记录没有就按当前配置。 */
   settings?: WorkerSettings | OpenCodeWorkerSettings
   status: WorkerStatus
+  /** 仅记录失败轮次的收尾结果；旧失败缺省视为未确认，不允许续派。 */
+  settlement?: "confirmed" | "unconfirmed"
   /** 失败时给 host 看的原因。 */
   error?: string
   createdAt: number
@@ -106,7 +108,6 @@ const COLLECTIONS = {
 } as const
 
 type Collection = keyof typeof COLLECTIONS
-type LockedCollection = "tasks" | "questions"
 
 function recordPath(collection: Collection, id: string): string {
   const { pattern } = COLLECTIONS[collection]
@@ -125,15 +126,6 @@ async function loadRecord<T>(collection: Collection, id: string): Promise<T | un
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
     throw error
   }
-}
-
-async function saveRecord<T extends Stamped>(collection: "workers", record: T): Promise<void> {
-  const dir = join(home(), collection)
-  await mkdir(dir, { recursive: true })
-  const path = recordPath(collection, record.id)
-  const tmp = `${path}.tmp`
-  await writeFile(tmp, serialize(record), "utf8")
-  await replaceRecord(collection, tmp, path)
 }
 
 function serialize(record: Stamped, updatedAt = Date.now()): string {
@@ -186,21 +178,19 @@ export function newTask(directory: string, sessionID: string, title: string): Ta
 export const loadTask = (id: string) => loadRecord<Task>("tasks", id)
 export const listTasks = () => listRecords<Task>("tasks")
 
-/** 任务和询问的锁只覆盖本地读改写；最多争用约一秒，不抢占已有锁。 */
-async function withRecordLock<T>(
-  collection: LockedCollection,
-  id: string,
-  update: (path: string) => Promise<T>,
-): Promise<T> {
+/** 锁只覆盖本地读改写；任务和询问最多争用约一秒，力工沿用即时拒绝，不抢占已有锁。 */
+async function withRecordLock<T>(collection: Collection, id: string, update: (path: string) => Promise<T>): Promise<T> {
   const path = recordPath(collection, id)
   await mkdir(join(home(), collection), { recursive: true })
-  const lockPath = path + ".lock"
+  const lockPath = path + (collection === "workers" ? ".dispatch" : ".lock")
   for (let attempt = 0; ; attempt++) {
     let lock
     try {
       lock = await open(lockPath, "wx")
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (collection === "workers")
+        throw new Error(`力工 ${id} 的记录正在派活或写回，请用 worker_status 核对；残留锁须核实原进程后处理`)
       if (attempt >= 50)
         throw new Error(
           `${collection === "tasks" ? "任务" : "询问"} ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`,
@@ -220,8 +210,13 @@ async function withRecordLock<T>(
   }
 }
 
-async function writeLockedRecord(collection: LockedCollection, path: string, record: Task | Question): Promise<void> {
-  const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`
+async function writeLockedRecord(
+  collection: Collection,
+  path: string,
+  record: Task | Question | Worker,
+): Promise<void> {
+  // 力工固定临时路径在短锁内排他创建，已有文件或目录一律保留，避免覆盖旧进程的残留。
+  const tmp = collection === "workers" ? `${path}.tmp` : `${path}.${randomBytes(8).toString("hex")}.tmp`
   const file = await open(tmp, "wx")
   try {
     try {
@@ -264,30 +259,60 @@ export function newWorker(directory: string, title: string): Worker {
 }
 
 export const loadWorker = (id: string) => loadRecord<Worker>("workers", id)
-export const saveWorker = (worker: Worker) => saveRecord("workers", worker)
 export const listWorkers = () => listRecords<Worker>("workers")
+
+/** 返回续派阻断原因，不根据错误文案推断原生执行是否停止。 */
+export function workerResumeBlocker(worker: Worker): string | undefined {
+  if (worker.status === "running") return "本轮仍在执行或收尾，不可抢占；请用 worker_status 核对"
+  if (worker.settlement === "unconfirmed" || (worker.status === "failed" && worker.settlement !== "confirmed"))
+    return "本轮收尾未确认，仅可查询，不能续派；请先核实原生会话与已有执行结果，再新建力工"
+  const sessionID = worker.harness === "opencode" ? worker.workerSessionID : worker.threadID
+  if (typeof sessionID !== "string" || !sessionID.trim())
+    return "力工缺少原生会话 ID，不能安全续派；请先核实原会话与已有执行结果，再新建力工"
+  return undefined
+}
+
+/** 新建时拒绝覆盖已有 ID，避免绕过旧轮次的续派限制。 */
+export async function createWorker(worker: Worker): Promise<void> {
+  await withRecordLock("workers", worker.id, async (path) => {
+    if (await loadWorker(worker.id)) throw new Error(`力工已存在：${worker.id}`)
+    await writeLockedRecord("workers", path, worker)
+  })
+}
+
+/** 检查点和终态只写回仍属于本轮的 running 记录，拒绝旧异步操作反写终态或续派轮次。 */
+export async function saveWorkerTurn(worker: Worker): Promise<void> {
+  await withRecordLock("workers", worker.id, async (path) => {
+    const previous = await loadWorker(worker.id)
+    const index = worker.turns.findLastIndex((turn) => turn.role === "host")
+    const expected = worker.turns[index]
+    const actual = previous?.turns[index]
+    if (
+      !previous ||
+      previous.status !== "running" ||
+      previous.turns.findLastIndex((turn) => turn.role === "host") !== index ||
+      !expected ||
+      actual?.role !== "host" ||
+      actual.at !== expected.at ||
+      actual.text !== expected.text
+    )
+      throw new Error(`力工 ${worker.id} 的轮次已变化，拒绝写回，请用 worker_status 核对`)
+    await writeLockedRecord("workers", path, worker)
+  })
+}
 
 /** 续派时跨进程互斥，持锁核对轮次，避免两次读取同一终态后重复执行。 */
 export async function claimWorkerTurn(worker: Worker): Promise<void> {
-  const path = recordPath("workers", worker.id)
-  const lock = path + ".dispatch"
-  try {
-    await writeFile(lock, serialize(worker), { flag: "wx" })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
-      throw new Error(`力工 ${worker.id} 正在派活，请用 worker_status 核对`)
-    throw error
-  }
-  try {
+  await withRecordLock("workers", worker.id, async (path) => {
     const previous = await loadWorker(worker.id)
-    if (!previous || previous.status === "running" || previous.turns.length !== worker.turns.length - 1) {
+    if (!previous) throw new Error(`没有这个力工：${worker.id}`)
+    const blocker = workerResumeBlocker(previous)
+    if (blocker) throw new Error(blocker)
+    if (previous.turns.length !== worker.turns.length - 1)
       throw new Error(`力工 ${worker.id} 的轮次已变化，请用 worker_status 核对`)
-    }
-    await replaceRecord("workers", lock, path)
-  } catch (error) {
-    await unlink(lock)
-    throw error
-  }
+    worker.settlement = undefined
+    await writeLockedRecord("workers", path, worker)
+  })
 }
 
 export function newQuestion(taskID: string, supervisorSession: string, question: string): Question {

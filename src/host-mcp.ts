@@ -6,7 +6,7 @@ import { z } from "zod"
 import { askSupervisor, waitAnswer, type AskResult } from "./core/ask.js"
 import { loadConfig } from "./core/config.js"
 import { reportToSupervisor } from "./core/relay.js"
-import type { Worker } from "./core/store.js"
+import { workerResumeBlocker, type Worker } from "./core/store.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker, type DispatchResult } from "./core/worker.js"
 
 const VERSION = "0.1.0"
@@ -39,7 +39,10 @@ function render(result: DispatchResult, label: string, watch?: "set" | "cancel")
   const { harness, model, session } = harnessDetails(worker)
   const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}，Harness ${harness}，模型 ${model}，原生会话 ${session}，状态 ${worker.status}。`
   if (!result.stillRunning) {
-    if (worker.status === "failed") throw new Error(`${head}失败原因：${worker.error ?? "未知错误"}`)
+    if (worker.status === "failed")
+      throw new Error(
+        `${head}失败原因：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
+      )
     return `${head}\n${label} 的回话：\n${reply ?? "（没有回话）"}`
   }
   if (watch === "cancel") return `${head}\n已取消本轮提醒，力工继续执行，完成、失败或执行超时后仍会通知派活会话。`
@@ -57,6 +60,7 @@ server.registerTool(
     description:
       "派 worker 在 directory 中调查、实现、验证或审查；默认使用配置中的 Harness 与模型（初始为 Codex），Codex 沙箱和审批由配置决定。OpenCode 沿用原生权限，不受 Codex 沙箱或审批设置约束，只读 Codex 的限制不能跨 Harness 沿用。可先派只读调查，实现按已汇报方案的步骤派发。" +
       "新力工必填 directory，可选 harness、model；OpenCode 须先启用。续派只带 worker ID 和指令，不传 harness 或 model，沿用原会话和快照，OpenCode 禁用后不能续派。投递后立即返回 ID，可结束本次响应。" +
+      "收尾未确认、旧失败未记录收尾状态或缺少原生会话 ID 时只可查询，不可续派；先核实原会话与已有执行结果，再新建力工，不自动重做。" +
       "完成、失败或执行超时后自动唤醒派活会话；中途提醒用 worker_watch，缺少会话或未收到通知用 worker_wait 或 worker_status。取回结果后由宿主按方案验收并汇报。",
     inputSchema: {
       prompt: z
@@ -148,7 +152,7 @@ server.registerTool(
   {
     title: "力工状态",
     description:
-      "立即查看力工状态、派活轮次、通知宿主、目录、Harness、所选模型、原生会话、最近派活、回话和失败原因。收到通知后可核对轮次。",
+      "立即查看力工状态、收尾状态及续派限制、派活轮次、通知宿主、目录、Harness、所选模型、原生会话、最近派活、回话和失败原因。收到通知后可核对轮次。",
     inputSchema: { worker: z.string().describe("力工 ID") },
   },
   async ({ worker }) => {
@@ -156,9 +160,20 @@ server.registerTool(
       const { worker: found, lastPrompt, lastReply } = await viewWorker(worker)
       const prompts = found.turns.filter((turn) => turn.role === "host")
       const { harness, model, session } = harnessDetails(found)
+      const settlement =
+        found.status === "failed"
+          ? found.settlement === "confirmed"
+            ? "已确认"
+            : found.settlement === "unconfirmed"
+              ? "未确认"
+              : "未记录，视为未确认"
+          : found.status === "running"
+            ? "执行或收尾中"
+            : "已完成"
       const lines = [
         `力工 ${found.id}《${found.title}》`,
         `状态：${found.status}`,
+        `收尾状态：${settlement}`,
         `本轮派活：第 ${prompts.length} 轮，派活时间 ${prompts.at(-1)?.at ?? "（未记录）"}`,
         `本轮派活会话：${found.opencodeSession ?? "（未记录，无法自动唤醒，请用 worker_wait 或 worker_status）"}`,
         `目录：${found.directory}`,
@@ -169,6 +184,8 @@ server.registerTool(
         `最近回话${found.status !== "done" && lastReply !== undefined ? "（之前轮次）" : ""}：${lastReply ?? "（还没有）"}`,
       ]
       if (found.error) lines.push(`失败原因：${found.error}`)
+      const blocker = workerResumeBlocker(found)
+      if (blocker) lines.push(`续派限制：${blocker}`)
       return text(lines.join("\n"))
     } catch (error) {
       return failure(error)

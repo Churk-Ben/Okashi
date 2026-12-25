@@ -61,6 +61,8 @@ export const codexWorkerProvider: WorkerProvider<WorkerSettings> = {
   async run({ directory, sessionID, settings, prompt, signal }, onEvent) {
     if (!sdk) throw new WorkerProviderError("Codex SDK 不可用，请检查安装")
     let streamFailure: Error | undefined
+    let turnFailure: Error | undefined
+    let ended = false
     try {
       const codex = new sdk.Codex()
       const options: ThreadOptions = {
@@ -75,22 +77,32 @@ export const codexWorkerProvider: WorkerProvider<WorkerSettings> = {
       let reply = ""
       for await (const event of events) {
         signal.throwIfAborted()
-        onEvent({
+        const checkpoint = onEvent({
           type: "item" in event ? `${event.type} (${event.item.type})` : event.type,
           ...(event.type === "thread.started" ? { sessionID: event.thread_id } : {}),
         })
+        if (checkpoint) await checkpoint
         // 按 SDK run 的规则取最后一个 turn 的最后一条助手消息。
         if (event.type === "turn.started") reply = ""
         if (event.type === "item.completed" && event.item.type === "agent_message") reply = event.item.text
         // error 后仍可能恢复；只有带正文的成功终态才能清除临时错误。
         if (event.type === "error") streamFailure = safeFailure(event) ?? streamFailure ?? new Error("Codex 执行失败")
-        if (event.type === "turn.failed") throw safeFailure(event.error) ?? streamFailure ?? new Error("Codex 执行失败")
+        // 原生失败后继续消费到 EOF，让 SDK 完成退出处理，再允许轮次管理判断收尾。
+        if (event.type === "turn.failed")
+          turnFailure = safeFailure(event.error) ?? streamFailure ?? new Error("Codex 执行失败")
         if (event.type === "turn.completed" && reply.trim()) streamFailure = undefined
       }
+      ended = true
+      if (turnFailure) throw turnFailure
       if (streamFailure) throw streamFailure
       return reply
     } catch (error) {
-      throw safeFailure(error) ?? streamFailure ?? error
+      const safe = safeFailure(error) ?? turnFailure ?? streamFailure
+      // SDK 未提供结构化退出回执；正常 EOF 以外的异常不能猜测为已停止。
+      throw new WorkerProviderError(
+        safe?.message ?? "Codex 执行失败，请核实执行结果",
+        !ended || (safe instanceof WorkerProviderError && safe.cleanupUnconfirmed),
+      )
     }
   },
 }
