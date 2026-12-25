@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-准备好 Node.js 20 或更高版本，启动本机的 Miyu 和 OpenCode v2，确保力工能使用 Codex CLI。
+准备好 Node.js 24 或更高版本，启动本机的 Miyu 和 OpenCode v2。
 
 在两端的 MCP 配置中分别加入下面的 `okashi` 项，保留已有服务。示例用 `npx` 启动，两端请使用同一版本的 Okashi。若已安装 `okashi` 命令，也可以分别使用 `okashi supervisor-mcp` 和 `okashi host-mcp`。
 

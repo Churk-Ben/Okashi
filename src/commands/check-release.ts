@@ -2,10 +2,7 @@
 
 import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
-
-// 构建后本文件位于 dist/commands/，向上两级是包根目录。
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..")
+import { packageRoot, packageVersion as version } from "../infra/package.js"
 
 /** 校验通过返回说明文字；标签、版本或发布说明不符合约定时抛错。 */
 export function checkRelease(tag: string | undefined): string {
@@ -16,14 +13,11 @@ export function checkRelease(tag: string | undefined): string {
     throw new Error(`标签 ${tag} 不是 vX.Y.Z 格式`)
   }
 
-  const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { version?: string }
-  const version = pkg.version
-  if (!version) throw new Error("package.json 缺少 version")
   if (tag !== `v${version}`) {
     throw new Error(`标签 ${tag} 与 package.json 版本 ${version} 不一致`)
   }
 
-  const notesPath = path.join(root, "CHANGELOG", "releases", `${version}.md`)
+  const notesPath = path.join(packageRoot, "CHANGELOG", "releases", `${version}.md`)
   if (!existsSync(notesPath)) {
     throw new Error(`缺少发布说明 CHANGELOG/releases/${version}.md`)
   }

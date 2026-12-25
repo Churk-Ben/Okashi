@@ -5,7 +5,7 @@ import { Command } from "commander"
 
 const program = new Command()
   .name("okashi")
-  .description("连接 supervisor、OpenCode 与 Codex CLI 的命令行入口")
+  .description("连接门户、宿主与 ACP 力工的命令行入口")
   .helpOption("-h, --help", "显示帮助")
   .helpCommand("help [command]", "显示子命令帮助")
 
@@ -13,14 +13,14 @@ program
   .command("supervisor-mcp")
   .description("给 supervisor（门户）用的 MCP 服务（stdio）")
   .action(async () => {
-    await import("./supervisor-mcp.js")
+    await import("./entrypoints/supervisor-mcp.js")
   })
 
 program
   .command("host-mcp")
   .description("给 host（宿主，OpenCode）用的 MCP 服务（stdio）")
   .action(async () => {
-    await import("./host-mcp.js")
+    await import("./entrypoints/host-mcp.js")
   })
 
 program
