@@ -16,8 +16,10 @@ export async function startFakeOpenCode(options = {}) {
   const replyDelayMs = options.replyDelayMs ?? 30
   const reply = options.reply ?? ((text) => `收到：${text}`)
   const sessions = new Map()
+  const messageCursors = new Map()
   const requests = []
   let nextID = 1
+  let nextCursorID = 1
 
   function finish(session) {
     if (session.done) return
@@ -28,12 +30,20 @@ export async function startFakeOpenCode(options = {}) {
       id: `msg_a_${session.messages.length}`,
       type: "assistant",
       time: { created: Date.now(), completed: Date.now() },
+      agent: session.agent ?? "fake",
+      model: session.model ?? { providerID: "fake", id: "fake" },
+      finish: "stop",
       content: [
         { type: "reasoning", text: "internal reasoning" },
         { type: "text", text },
       ],
     })
-    session.messages.push({ id: `msg_i_${session.messages.length}`, type: "idle", time: { created: Date.now() } })
+    session.messages.push({
+      id: `msg_i_${session.messages.length}`,
+      type: "idle",
+      time: { created: Date.now() },
+      outcome: "succeeded",
+    })
     for (const waiting of session.waiters.splice(0)) waiting()
   }
 
@@ -122,8 +132,28 @@ export async function startFakeOpenCode(options = {}) {
 
     if (req.method === "GET" && action === "message") {
       const limit = Number(url.searchParams.get("limit") ?? 20)
-      const messages = [...session.messages].reverse().slice(0, limit)
-      return send(200, { data: messages })
+      if (!Number.isSafeInteger(limit) || limit < 1) return send(400, { error: "invalid limit" })
+      const cursor = url.searchParams.get("cursor")
+      const order = url.searchParams.get("order")
+      let page
+      if (cursor !== null) {
+        page = messageCursors.get(cursor)
+        if (order !== null || page?.sessionID !== session.id) return send(400, { error: "invalid cursor" })
+      } else {
+        if (order !== null && order !== "asc" && order !== "desc") return send(400, { error: "invalid order" })
+        // 游标绑定会话和消息快照，翻页不受后续追加影响。
+        const messages = [...session.messages]
+        if (order !== "asc") messages.reverse()
+        page = { sessionID: session.id, messages, offset: 0 }
+      }
+      const data = page.messages.slice(page.offset, page.offset + limit)
+      const offset = page.offset + data.length
+      let next = null
+      if (offset < page.messages.length) {
+        next = `cursor_fake_${nextCursorID++}`
+        messageCursors.set(next, { ...page, offset })
+      }
+      return send(200, { data, cursor: { next } })
     }
 
     return send(404, { error: "not found" })

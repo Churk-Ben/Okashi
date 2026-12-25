@@ -121,11 +121,25 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
       directory: "E:/fake/project",
     })
     const id = out.match(taskID)[0]
+    const [session] = [...fake.sessions.values()]
+    fake.finish(session)
+    // 本轮输入位于次页，中间工具步骤的文字不能成为最终结果。
+    session.messages.splice(
+      1,
+      0,
+      ...Array.from({ length: 21 }, (_, index) => ({
+        id: `msg_step_${index}`,
+        type: "assistant",
+        time: { created: 1, completed: 2 },
+        finish: "tool-calls",
+        content: [{ type: "text", text: "工具步骤" }],
+      })),
+    )
     const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 5 })
+    assert.ok(fake.requests.some((item) => item.query.has("cursor") && !item.query.has("order")))
     assert.match(waited, /最近启动好像慢了/)
     assert.equal(await call(client, "okashi_wait", { task: id, wait_seconds: 0 }), waited)
 
-    const [session] = [...fake.sessions.values()]
     assert.equal(session.directory, "E:/fake/project")
     assert.equal(session.prompts.length, 1)
     assert.match(session.prompts[0], /宿主（host）/)
@@ -133,6 +147,7 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
 
     const record = await taskRecord(fake, id)
     assert.equal(record.turns[0].submission, "accepted")
+    assert.equal(record.turns[0].execution, "succeeded")
     assert.equal(record.turns[0].inputID, session.messages[0].id)
     assert.equal(record.turns[1].replySource, "native")
     assert.ok(!JSON.stringify([record, waited]).includes("PRIVATE_NATIVE"))
@@ -160,6 +175,17 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
     assert.equal(session.prompts.length, 2)
     assert.equal(session.prompts[1], "只改重复读取配置的地方。")
     assert.notEqual((await taskRecord(fake, id)).turns[2].inputID, record.turns[0].inputID)
+
+    await call(client, "okashi_delegate", { task: id, message: "失败残文" })
+    fake.finish(session)
+    session.messages.at(-1).outcome = "failed"
+    session.messages.at(-2).error = { message: "PRIVATE_NATIVE_ERROR" }
+    const failed = await call(client, "okashi_wait", { task: id, wait_seconds: 2 })
+    const saved = await taskRecord(fake, id)
+    assert.equal(saved.turns.at(-1).execution, "failed")
+    assert.equal(saved.status, "failed")
+    assert.ok(!failed.includes("收到：失败残文"))
+    assert.ok(!JSON.stringify([failed, saved]).includes("PRIVATE_NATIVE_ERROR"))
 
     // 去掉输入身份模拟升级前的任务；读取已保存回话不应触发网络请求或迁移。
     const path = join(fake.home, "tasks", id + ".json")
@@ -209,7 +235,11 @@ test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续�
     assert.match(answer, /先别动 X/)
     fake.finish([...fake.sessions.values()][0])
     const waited = await call(client, "okashi_wait", { task, wait_seconds: 5 })
-    assert.match(waited, /先别动 X/)
+    // 首答通知也是原生输入，同一执行段内无法确定回话属于哪条指令。
+    assert.ok(!waited.includes("先别动 X"))
+    assert.equal((await taskRecord(fake, task)).turns[0].execution, "unconfirmed")
+    await call(host, "supervisor_report", { task, message: "已按决定保留 X" })
+    assert.ok((await call(client, "okashi_wait", { task, wait_seconds: 0 })).includes("已按决定保留 X"))
   } finally {
     await host.close()
     await client.close()
@@ -301,7 +331,17 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
   const old = barrier()
   const latest = barrier()
   const reads = [cancelled, first, old, latest]
-  const nativeReply = (text) => [{ type: "assistant", time: { created: Date.now() }, content: text }]
+  const nativeReply = (text, inputID) => [
+    { type: "idle", id: "msg_idle", outcome: "succeeded" },
+    {
+      id: "msg_result",
+      type: "assistant",
+      time: { created: 1, completed: 2 },
+      finish: "stop",
+      content: [{ type: "text", text }],
+    },
+    { id: inputID, type: "user" },
+  ]
   const fake = await startFakeOpenCode({
     replyDelayMs: 60000,
     async onRequest({ url, send }) {
@@ -310,7 +350,7 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
         return true
       }
       if (url.pathname.endsWith("/message") && reads.length) {
-        send(200, { data: await reads.shift().hold() })
+        send(200, { data: await reads.shift().hold(), cursor: {} })
         return true
       }
     },
@@ -345,7 +385,8 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     const afterCancel = await cleanup
     assert.equal(afterCancel.status, "running")
     assert.equal(afterCancel.turns.length, 1)
-    cancelled.release(nativeReply("取消后迟到的正文"))
+    const firstID = afterCancel.turns[0].inputID
+    cancelled.release(nativeReply("取消后迟到的正文", firstID))
     const firstWait = call(client, "okashi_wait", { task, wait_seconds: 5 })
     await first.reached
     const oldWait = other.callTool({ name: "okashi_wait", arguments: { task, wait_seconds: 5 } })
@@ -356,7 +397,7 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
 
     // 汇报落盘时，两个等待都已取得旧快照并停在读原生消息处。
     await call(host, "supervisor_report", { task, message: "调查进展" })
-    first.release(nativeReply("不应覆盖汇报的原生正文"))
+    first.release(nativeReply("不应覆盖汇报的原生正文", firstID))
     assert.ok((await firstWait).includes("调查进展"))
     const reported = await taskRecord(fake, task)
     assert.deepEqual(
@@ -377,7 +418,7 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     const latestMarker = (await taskRecord(fake, task)).waits[0].id
     assert.notEqual(latestMarker, oldMarker)
 
-    old.release(nativeReply("旧轮迟到的原生正文"))
+    old.release(nativeReply("旧轮迟到的原生正文", firstID))
     assert.equal((await oldWait).isError, true)
     const continued = await taskRecord(fake, task)
     assert.deepEqual(
@@ -397,12 +438,13 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
       ["首轮调查", "补充限制甲", "补充限制乙"].sort(),
     )
 
-    latest.release(nativeReply("当前轮回话"))
+    latest.release(nativeReply("当前轮回话", continued.turns.at(-1).inputID))
     await latestWait
     const done = await taskRecord(fake, task)
     assert.equal(done.waits, undefined)
     assert.equal(done.status, "replied")
-    assert.deepEqual(done.turns.slice(0, -1), continued.turns)
+    assert.deepEqual(done.turns.slice(0, -2), continued.turns.slice(0, -1))
+    assert.deepEqual(done.turns.at(-2), { ...continued.turns.at(-1), execution: "succeeded" })
     assert.equal(done.turns.at(-1).text, "当前轮回话")
     assert.deepEqual(await readdir(join(fake.home, "tasks")), [task + ".json"])
   } finally {
@@ -546,6 +588,7 @@ test("提交前保存输入身份，区分未知与拒绝，迟到回执不覆�
       supervisor_session: "missing-session",
     })
     const task = out.match(taskID)[0]
+    fake.finish([...fake.sessions.values()][0])
     const lost = call(client, "okashi_delegate", { task, message: "接收后断线" })
     await received.reached
     const pending = (await taskRecord(fake, task)).turns.at(-1)
@@ -556,7 +599,10 @@ test("提交前保存输入身份，区分未知与拒绝，迟到回执不覆�
     assert.ok((await lost).includes(task))
     assert.ok([...fake.sessions.values()][0].messages.some((item) => item.id === pending.inputID))
     assert.equal((await taskRecord(fake, task)).turns.at(-1).submission, "unknown")
-    await call(client, "okashi_wait", { task, wait_seconds: 0 })
+    fake.finish([...fake.sessions.values()][0])
+    const recovered = await call(client, "okashi_wait", { task, wait_seconds: 2 })
+    assert.ok(recovered.includes("收到：接收后断线"))
+    assert.equal((await taskRecord(fake, task)).turns.at(-2).execution, "succeeded")
     assert.equal(fake.requests.filter((r) => r.body?.id === pending.inputID).length, 1)
     await call(client, "okashi_delegate", { task, message: "错误回执" })
     assert.equal((await taskRecord(fake, task)).turns.at(-1).submission, "unknown")
