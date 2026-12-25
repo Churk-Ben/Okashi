@@ -1,12 +1,14 @@
 /** 力工 Provider 的内部契约：连接轮次管理与 Harness 适配。 */
 
 import type { Config } from "./config.js"
-import type { WorkerSettings } from "./store.js"
 
-export interface WorkerRunInput {
+export interface WorkerRunInput<S> {
   directory: string
-  threadID?: string
-  settings: WorkerSettings
+  /** Provider 的原生会话，不是派活宿主会话。 */
+  sessionID?: string
+  /** 仅供检查会话归属，不能交给模型。 */
+  hostSessionID?: string
+  settings: S
   prompt: string
   signal: AbortSignal
 }
@@ -14,11 +16,16 @@ export interface WorkerRunInput {
 /** 只向轮次管理方交付事件类型和线程 ID，不携带命令、输出或原始异常。 */
 export interface WorkerEvent {
   type: string
-  threadID?: string
+  sessionID?: string
 }
 
-export interface WorkerProvider {
+export interface WorkerProvider<S> {
   /** 创建力工时保存快照；旧记录缺少快照时按当前配置执行。 */
-  snapshot(config: Config): WorkerSettings
-  run(input: WorkerRunInput, onEvent: (event: WorkerEvent) => void): Promise<string>
+  snapshot(config: Config, model?: string): S
+  run(input: WorkerRunInput<S>, onEvent: (event: WorkerEvent) => void): Promise<string>
+}
+
+/** 仅接受 Provider 预设的安全提示；不得传入原始异常、命令或凭证。 */
+export class WorkerProviderError extends Error {
+  override name = "WorkerProviderError"
 }
