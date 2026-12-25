@@ -1,13 +1,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { EventEmitter, once } from "node:events"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Codex } from "@openai/codex-sdk"
 import { OpenCode } from "../dist/core/opencode.js"
-import { loadWorker, saveWorker } from "../dist/core/store.js"
+import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/core/store.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } from "../dist/core/worker.js"
 
 const modelErrorEvent = {
@@ -15,7 +15,7 @@ const modelErrorEvent = {
   message: JSON.stringify({ error: { code: "model_not_found", message: "PRIVATE_MODEL" } }),
 }
 
-async function fixture(t) {
+async function fixture(t, beforeIdentity) {
   const home = await mkdtemp(join(tmpdir(), "okashi-worker-"))
   const oldHome = process.env.OKASHI_HOME
   const oldConfig = process.env.OKASHI_CONFIG
@@ -32,37 +32,42 @@ async function fixture(t) {
   const messages = []
   const events = new EventEmitter()
   const runs = []
-  const thread = (id, options) => ({
-    id: id ?? "thread_1",
-    async runStreamed(input, { signal }) {
-      runs.push({ id, input, options, signal })
-      const next = once(events, "finish")
-      async function* stream() {
-        yield { type: "thread.started", thread_id: id ?? "thread_1" }
-        yield { type: "turn.started" }
-        yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
-        events.emit("started")
-        const [text] = await next
-        if (text instanceof Error) throw text
-        if (Array.isArray(text)) {
-          yield* text
-          return
+  let nextThread = 1
+  const thread = (id, options) => {
+    const threadID = id ?? `thread_${nextThread++}`
+    return {
+      id: threadID,
+      async runStreamed(input, { signal }) {
+        runs.push({ id, threadID, input, options, signal })
+        const next = once(events, "finish")
+        async function* stream() {
+          if (beforeIdentity) await beforeIdentity()
+          yield { type: "thread.started", thread_id: threadID }
+          yield { type: "turn.started" }
+          yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
+          events.emit("started")
+          const [text] = await next
+          if (text instanceof Error) throw text
+          if (Array.isArray(text)) {
+            yield* text
+            return
+          }
+          if (text && typeof text === "object") {
+            yield { type: "turn.failed", error: text }
+            return
+          }
+          if (!text) {
+            yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
+            return
+          }
+          yield { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } }
+          yield { type: "item.completed", item: { type: "agent_message", text } }
+          yield { type: "turn.completed" }
         }
-        if (text && typeof text === "object") {
-          yield { type: "turn.failed", error: text }
-          return
-        }
-        if (!text) {
-          yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
-          return
-        }
-        yield { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } }
-        yield { type: "item.completed", item: { type: "agent_message", text } }
-        yield { type: "turn.completed" }
-      }
-      return { events: stream() }
-    },
-  })
+        return { events: stream() }
+      },
+    }
+  }
   t.mock.method(Codex.prototype, "startThread", (options) => thread(undefined, options))
   t.mock.method(Codex.prototype, "resumeThread", thread)
   t.mock.method(OpenCode, "connect", async () => ({
@@ -90,16 +95,21 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   await assert.rejects(dispatch({ ...create, harness: "unknown" }))
   await assert.rejects(dispatch({ ...create, model: "  " }))
   await assert.rejects(dispatch({ ...create, harness: "opencode", model: "provider/model" }))
+  const started = once(events, "started")
   const first = await dispatch({
     prompt: "先查启动为什么慢。",
     directory: "E:/fake/project",
     opencodeSession: "host_a",
   })
+  await started
   const worker = first.worker.id
   const a = { worker, opencodeSession: "host_a" }
   const b = { worker, opencodeSession: "host_b" }
   assert.equal(first.stillRunning, true)
   assert.equal(first.worker.harness, "codex")
+  const active = (await viewWorker(worker)).worker
+  assert.equal(active.status, "running")
+  assert.equal(active.threadID, "thread_1")
   assert.equal(first.worker.turns[0].text, "先查启动为什么慢。")
   assert.equal(runs[0].id, undefined)
   assert.match(runs[0].input, /力工（worker/)
@@ -173,6 +183,10 @@ skip_git_repo_check = false
   assert.equal(runs[1].id, done.saved.threadID)
   assert.equal(runs[1].input, next.prompt)
   assert.deepEqual(runs[1].options, runs[0].options)
+  const path = join(process.env.OKASHI_HOME, "workers", worker + ".json")
+  const current = readFileSync(path, "utf8")
+  await assert.rejects(saveWorkerTurn({ ...first.worker, threadID: done.saved.threadID }))
+  assert.equal(readFileSync(path, "utf8"), current)
   await assert.rejects(watchWorker(a))
   const owner = results[0].status === "fulfilled" ? watchWorker : other.watchWorker
   await Promise.all([owner(b), owner({ ...b, cancel: true })])
@@ -183,6 +197,7 @@ skip_git_repo_check = false
   const failed = await finish()
   assert.equal(failed.session, "host_b")
   assert.equal(failed.saved.status, "failed")
+  assert.equal(failed.saved.settlement, "confirmed")
   assert.equal(failed.saved.threadID, done.saved.threadID)
   assert.deepEqual(failed.saved.settings, done.saved.settings)
   assert.ok(failed.saved.error)
@@ -196,17 +211,39 @@ skip_git_repo_check = false
   assert.ok(!log.includes("PRIVATE_DELIVERY"))
 
   t.mock.timers.reset()
+  const legacyFailed = await loadWorker(worker)
+  delete legacyFailed.settlement
+  const writeFixture = (record) => writeFile(path, JSON.stringify(record))
+  await writeFixture(legacyFailed)
+  const oldFailure = readFileSync(path, "utf8")
+  const stale = structuredClone(failed.saved)
+  stale.status = "running"
+  stale.settlement = undefined
+  stale.turns.push({ role: "host", text: "旧快照续派", at: Date.now() })
+  await assert.rejects(claimWorkerTurn(stale))
+  await assert.rejects(dispatch({ worker, prompt: "核对旧失败记录" }))
+  assert.equal(readFileSync(path, "utf8"), oldFailure)
+  assert.equal(runs.length, 2)
+
+  // 隔离夹具还原已确认的失败，验证正常续派，再以成功结果模拟旧 done 记录。
+  await writeFixture(failed.saved)
+  const resumed = await dispatch({ worker, prompt: "确认收尾后复核", opencodeSession: "host_a" })
+  assert.equal(resumed.worker.settlement, undefined)
+  assert.equal(resumed.worker.error, undefined)
+  assert.equal(runs[2].id, failed.saved.threadID)
+  assert.equal((await finish("已确认收尾并复核")).saved.status, "done")
   const legacy = await loadWorker(worker)
   delete legacy.harness
   delete legacy.settings
-  await saveWorker(legacy)
+  delete legacy.settlement
+  await writeFixture(legacy)
   const third = await dispatch({ worker, prompt: "复核" })
   assert.equal(third.worker.opencodeSession, undefined)
   assert.equal(third.worker.settings, undefined)
   assert.equal(third.worker.harness, undefined)
-  assert.equal(runs[2].id, done.saved.threadID)
-  assert.equal(runs[2].input, "复核")
-  assert.deepEqual(runs[2].options, {
+  assert.equal(runs[3].id, done.saved.threadID)
+  assert.equal(runs[3].input, "复核")
+  assert.deepEqual(runs[3].options, {
     workingDirectory: first.worker.directory,
     model: "fake-model",
     sandboxMode: "read-only",
@@ -221,19 +258,24 @@ skip_git_repo_check = false
   assert.equal(view.lastReply, "复核完毕")
   assert.equal(view.worker.settings, undefined)
   assert.deepEqual(await recentWorkers(), [view.worker])
-  assert.equal(messages.length, 3)
+  assert.equal(messages.length, 4)
 
+  view.worker.status = "failed"
+  view.worker.settlement = "confirmed"
+  delete view.worker.threadID
+  await writeFixture(view.worker)
+  await assert.rejects(dispatch({ worker, prompt: "Codex 失败缺少原生 ID，不能静默重建" }))
+  assert.equal(runs.length, 4)
   view.worker.harness = "opencode"
   view.worker.settings = { agent: "", model: "" }
-  view.worker.status = "failed"
-  await saveWorker(view.worker)
+  await writeFixture(view.worker)
   await assert.rejects(dispatch({ worker, prompt: "核对缺少原生 ID 的失败记录" }))
   view.worker.harness = "unknown"
-  await saveWorker(view.worker)
+  await writeFixture(view.worker)
   await assert.rejects(dispatch({ worker, prompt: "核对未知 Harness 记录" }))
 })
 
-test("执行超时落盘后通知，迟到事件不能改写已续派的结果", async (t) => {
+test("执行超时持久阻断续派，迟到事件不改写终态或另建力工的结果", async (t) => {
   const { events, messages, runs, finish } = await fixture(t)
   await writeFile(process.env.OKASHI_CONFIG, "[worker_agent]\nturn_timeout_seconds = 1\n")
   t.mock.timers.enable({ apis: ["setTimeout"] })
@@ -247,22 +289,41 @@ test("执行超时落盘后通知，迟到事件不能改写已续派的结果",
   await sent
   assert.equal(runs[0].signal.aborted, true)
   assert.equal(messages[0].saved.status, "failed")
+  assert.equal(messages[0].saved.settlement, "unconfirmed")
   assert.equal(messages[0].saved.threadID, "thread_1")
   assert.ok(messages[0].saved.error)
   assert.ok(messages[0].text.includes(messages[0].saved.error))
+  const path = join(process.env.OKASHI_HOME, "workers", a.worker + ".json")
+  const timedOut = readFileSync(path, "utf8")
   t.mock.timers.tick(1000)
-  await dispatch({ ...a, prompt: "核对已执行的操作" })
-  assert.equal(runs[1].id, messages[0].saved.threadID)
-  assert.equal(runs[1].input, "核对已执行的操作")
+  await assert.rejects(dispatch({ ...a, prompt: "核对已执行的操作" }))
+  const candidate = structuredClone(messages[0].saved)
+  candidate.status = "running"
+  candidate.settlement = undefined
+  candidate.turns.push({ role: "host", text: "不能绕过磁盘收尾状态", at: Date.now() })
+  await assert.rejects(claimWorkerTurn(candidate))
+  assert.equal(runs.length, 1)
+  const freshStarted = once(events, "started")
+  const fresh = await dispatch({
+    directory: first.worker.directory,
+    prompt: "独立核对已有操作",
+    opencodeSession: "host_a",
+  })
+  await freshStarted
+  assert.notEqual(runs[1].threadID, runs[0].threadID)
   const done = await finish("已核对")
+  assert.equal(done.saved.id, fresh.worker.id)
   assert.equal(done.saved.status, "done")
   assert.equal(done.saved.error, undefined)
-  assert.equal((await waitWorker(a.worker, 0)).reply, "已核对")
+  assert.equal((await waitWorker(fresh.worker.id, 0)).reply, "已核对")
+  await assert.rejects(waitWorker(a.worker, 0))
+  assert.equal(readFileSync(path, "utf8"), timedOut)
   assert.equal(messages.length, 2)
 })
 
 test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给安全提示且不猜测未知错误", async (t) => {
-  const { messages, runs, finish } = await fixture(t)
+  let identityGate
+  const { messages, events, runs, finish } = await fixture(t, () => identityGate)
   const create = {
     directory: "E:/fake/project",
     prompt: "检查",
@@ -270,7 +331,9 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
     harness: "codex",
     model: "chosen-model",
   }
+  const started = once(events, "started")
   const { worker } = await dispatch(create)
+  await started
   assert.equal(worker.settings.model, "chosen-model")
   assert.deepEqual(runs[0].options, {
     workingDirectory: create.directory,
@@ -287,6 +350,8 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
   assert.equal(done.saved.status, "running")
   assert.ok(done.text.includes("检查完成"))
   assert.ok(!done.text.includes("PRIVATE_AUTH"))
+  assert.equal((await stat(join(process.env.OKASHI_HOME, "workers", worker.id + ".json.tmp"))).isDirectory(), true)
+  await assert.rejects(dispatch({ worker: worker.id, prompt: "未保存终态不能重做" }))
 
   const failures = [
     new Error("PRIVATE_STDERR: model_not_found 只是命令输出，无法判断模型状态"),
@@ -301,6 +366,7 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
     const dispatched = await dispatch(create)
     const reported = await finish(failure)
     assert.equal(reported.saved.status, "failed")
+    assert.equal(reported.saved.settlement, failure instanceof Error ? "unconfirmed" : "confirmed")
     assert.equal(reported.session, "host_a")
     assert.ok(!JSON.stringify(reported).includes("PRIVATE_"))
     const view = await viewWorker(dispatched.worker.id)
@@ -310,4 +376,40 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
   }
   assert.equal(new Set(reasons).size, 3)
   assert.equal(reasons.at(-1), reasons.at(-2))
+
+  const saved = messages.at(-1).saved
+  const directory = join(process.env.OKASHI_HOME, "workers")
+  const path = join(directory, saved.id + ".json")
+  const beforeFailure = readFileSync(path, "utf8")
+  await assert.rejects(createWorker(saved))
+  assert.equal(readFileSync(path, "utf8"), beforeFailure)
+  const invalid = { ...saved, id: "w_00000000", extra: 1n }
+  await assert.rejects(createWorker(invalid), TypeError)
+  const files = await readdir(directory)
+  assert.ok(!files.some((file) => file.startsWith(invalid.id)))
+  const lock = path + ".dispatch"
+  await writeFile(lock, "PRIVATE_LOCK", { flag: "wx" })
+  await assert.rejects(createWorker(saved))
+  assert.equal(readFileSync(lock, "utf8"), "PRIVATE_LOCK")
+  await rm(lock)
+
+  let releaseIdentity
+  identityGate = new Promise((resolve) => {
+    releaseIdentity = resolve
+  })
+  const count = runs.length
+  const blocked = await dispatch(create)
+  const foreign = join(directory, blocked.worker.id + ".json.tmp")
+  await mkdir(foreign)
+  const sent = once(events, "sent")
+  releaseIdentity()
+  await sent
+  const checkpointFailure = messages.at(-1)
+  assert.equal(checkpointFailure.saved.status, "running")
+  assert.equal(checkpointFailure.saved.threadID, undefined)
+  assert.equal(runs.at(-1).signal.aborted, true)
+  assert.ok(checkpointFailure.text.includes(runs.at(-1).threadID))
+  assert.equal((await stat(foreign)).isDirectory(), true)
+  await assert.rejects(dispatch({ worker: blocked.worker.id, prompt: "检查点失败不能重投" }))
+  assert.equal(runs.length, count + 1)
 })
