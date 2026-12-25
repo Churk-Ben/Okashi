@@ -1,12 +1,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeMiyu } from "./helpers/fake-miyu.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
+import { createTask, newTask, updateTask } from "../dist/core/store.js"
 
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
@@ -39,6 +41,62 @@ async function call(client, name, args) {
   assert.ok(!result.isError, out)
   return out
 }
+
+/** HTTP 替身到达指定请求后暂停，由用例明确放行。 */
+function barrier() {
+  const reached = Promise.withResolvers()
+  const released = Promise.withResolvers()
+  return {
+    reached: reached.promise,
+    release: released.resolve,
+    hold() {
+      reached.resolve()
+      return released.promise
+    },
+  }
+}
+
+test("任务短锁有界争用，失败保留原记录并清理自有文件", { timeout: 5000 }, async () => {
+  const home = await mkdtemp(join(tmpdir(), "okashi-task-store-"))
+  const previous = process.env.OKASHI_HOME
+  process.env.OKASHI_HOME = home
+  try {
+    const task = await createTask(newTask("E:/fake/project", "session", "原记录"))
+    const path = join(home, "tasks", task.id + ".json")
+    const original = await readFile(path, "utf8")
+    await assert.rejects(createTask({ ...task, title: "不能覆盖" }))
+    await writeFile(path + ".tmp", "非本次写入的文件")
+    await assert.rejects(
+      updateTask(task.id, (current) => {
+        // 模拟编码失败，覆盖已创建临时文件之后的异常清理。
+        current.turns.push(current)
+      }),
+    )
+    assert.equal(await readFile(path, "utf8"), original)
+    assert.deepEqual((await readdir(join(home, "tasks"))).sort(), [task.id + ".json", task.id + ".json.tmp"])
+
+    await writeFile(path + ".lock", "其他进程持有", { flag: "wx" })
+    let invoked = false
+    await assert.rejects(
+      updateTask(task.id, () => {
+        invoked = true
+      }),
+    )
+    assert.equal(invoked, false)
+    assert.equal(await readFile(path + ".lock", "utf8"), "其他进程持有")
+    await unlink(path + ".lock")
+    await updateTask(task.id, (current) => {
+      current.title = "恢复更新"
+    })
+    assert.equal(JSON.parse(await readFile(path, "utf8")).title, "恢复更新")
+    assert.equal(await readFile(path + ".tmp", "utf8"), "非本次写入的文件")
+    assert.deepEqual((await readdir(join(home, "tasks"))).sort(), [task.id + ".json", task.id + ".json.tmp"])
+  } finally {
+    if (previous === undefined) delete process.env.OKASHI_HOME
+    else process.env.OKASHI_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
 
 test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 40 })
@@ -171,6 +229,94 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
   }
 })
 
+test("并发等待、续接和汇报保留所有轮次，旧等待不清除新等待或错存原生回复", { timeout: 10000 }, async () => {
+  const first = barrier()
+  const old = barrier()
+  const latest = barrier()
+  const reads = [first, old, latest]
+  const nativeReply = (text) => [{ type: "assistant", time: { created: Date.now() }, content: text }]
+  const fake = await startFakeOpenCode({
+    replyDelayMs: 60000,
+    async onRequest({ url, send }) {
+      if (url.pathname.endsWith("/wait")) {
+        send(204)
+        return true
+      }
+      if (url.pathname.endsWith("/message") && reads.length) {
+        send(200, { data: await reads.shift().hold() })
+        return true
+      }
+    },
+  })
+  const client = await openClient(fake)
+  const other = await openClient(fake)
+  const host = await openClient(fake, undefined, "host-mcp")
+  try {
+    const delegated = await call(client, "okashi_delegate", {
+      directory: "E:/fake/project",
+      message: "首轮调查",
+      supervisor_session: "parent-session",
+    })
+    const task = delegated.match(taskID)[0]
+    const firstWait = call(client, "okashi_wait", { task, wait_seconds: 5 })
+    await first.reached
+    const oldWait = other.callTool({ name: "okashi_wait", arguments: { task, wait_seconds: 5 } })
+    await old.reached
+    const oldMarker = (await taskRecord(fake, task)).waitingSince
+
+    // 汇报落盘时，两个等待都已取得旧快照并停在读原生消息处。
+    await call(host, "supervisor_report", { task, message: "调查进展" })
+    first.release(nativeReply("不应覆盖汇报的原生正文"))
+    assert.ok((await firstWait).includes("调查进展"))
+    const reported = await taskRecord(fake, task)
+    assert.equal(reported.waitingSince, oldMarker)
+    assert.deepEqual(
+      reported.turns.map((turn) => turn.text),
+      ["首轮调查", "调查进展"],
+    )
+
+    await Promise.all([
+      call(client, "okashi_delegate", { task, message: "补充限制甲" }),
+      call(other, "okashi_delegate", { task, message: "补充限制乙" }),
+    ])
+    const latestWait = call(client, "okashi_wait", { task, wait_seconds: 5 })
+    await latest.reached
+    const latestMarker = (await taskRecord(fake, task)).waitingSince
+    assert.notEqual(latestMarker, oldMarker)
+
+    old.release(nativeReply("旧轮迟到的原生正文"))
+    assert.equal((await oldWait).isError, true)
+    const continued = await taskRecord(fake, task)
+    assert.equal(continued.waitingSince, latestMarker)
+    assert.equal(continued.status, "running")
+    assert.deepEqual(
+      continued.turns.filter((turn) => turn.role === "host").map((turn) => turn.text),
+      ["调查进展"],
+    )
+    assert.deepEqual(
+      continued.turns
+        .filter((turn) => turn.role === "supervisor")
+        .map((turn) => turn.text)
+        .sort(),
+      ["首轮调查", "补充限制甲", "补充限制乙"].sort(),
+    )
+
+    latest.release(nativeReply("当前轮回话"))
+    await latestWait
+    const done = await taskRecord(fake, task)
+    assert.equal(done.waitingSince, undefined)
+    assert.equal(done.status, "replied")
+    assert.deepEqual(done.turns, [...continued.turns, { role: "host", text: "当前轮回话", at: done.turns.at(-1).at }])
+    assert.deepEqual(await readdir(join(fake.home, "tasks")), [task + ".json"])
+  } finally {
+    for (const gate of [first, old, latest]) gate.release([])
+    await host.close()
+    await other.close()
+    await client.close()
+    await fake.close()
+  }
+})
+
 test("投递工具不公开 wait_seconds，旧调用仍立即返回，门户答复唤醒宿主", async () => {
   const fake = await startFakeOpenCode({ replyDelayMs: 1500 })
   await mkdir(fake.home)
@@ -217,7 +363,16 @@ test("投递工具不公开 wait_seconds，旧调用仍立即返回，门户答�
 })
 
 test("唤醒失败仍能取回问题和答复，转达失败则标记任务失败", async () => {
-  const fake = await startFakeOpenCode()
+  const lateFailure = barrier()
+  const fake = await startFakeOpenCode({
+    async onRequest({ url, body, send }) {
+      if (url.pathname.endsWith("/prompt") && body.text === "迟到的失败") {
+        await lateFailure.hold()
+        send(400, { _tag: "InvalidRequestError" })
+        return true
+      }
+    },
+  })
   const client = await openClient(fake)
   const host = await openClient(fake, undefined, "host-mcp")
   try {
@@ -231,6 +386,16 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
     const question = asked.match(/q_[0-9a-f]{8}/)[0]
     assert.ok((await call(client, "okashi_wait", { task, wait_seconds: 0 })).includes(question))
 
+    // 旧投递在网络中等待时，新轮和汇报均已落盘。
+    const late = client.callTool({ name: "okashi_delegate", arguments: { task, message: "迟到的失败" } })
+    await lateFailure.reached
+    await call(client, "okashi_delegate", { task, message: "新轮指令" })
+    await call(host, "supervisor_report", { task, message: "新轮汇报" })
+    const newer = await taskRecord(fake, task)
+    lateFailure.release()
+    assert.equal((await late).isError, true)
+    assert.deepEqual(await taskRecord(fake, task), newer)
+
     // 模拟绑定的 OpenCode 会话已不存在。
     fake.sessions.clear()
     await call(client, "okashi_answer", { question, answer: "先别动 X" })
@@ -239,6 +404,7 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
     assert.ok(result.isError)
     assert.equal((await taskRecord(fake, task)).status, "failed")
   } finally {
+    lateFailure.release()
     await host.close()
     await client.close()
     await fake.close()

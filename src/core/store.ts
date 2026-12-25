@@ -1,7 +1,7 @@
 /** 本地记录：任务（supervisor ↔ host）和力工（host ↔ worker），各存一类 JSON 文件。 */
 
 import { randomBytes } from "node:crypto"
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -126,7 +126,7 @@ async function loadRecord<T>(collection: Collection, id: string): Promise<T | un
   }
 }
 
-async function saveRecord<T extends Stamped>(collection: Collection, record: T): Promise<void> {
+async function saveRecord<T extends Stamped>(collection: Exclude<Collection, "tasks">, record: T): Promise<void> {
   const dir = join(home(), collection)
   await mkdir(dir, { recursive: true })
   const path = recordPath(collection, record.id)
@@ -135,8 +135,8 @@ async function saveRecord<T extends Stamped>(collection: Collection, record: T):
   await replaceRecord(collection, tmp, path)
 }
 
-function serialize(record: Stamped): string {
-  record.updatedAt = Date.now()
+function serialize(record: Stamped, updatedAt = Date.now()): string {
+  record.updatedAt = updatedAt
   return JSON.stringify(record, null, 2) + "\n"
 }
 
@@ -183,8 +183,70 @@ export function newTask(directory: string, sessionID: string, title: string): Ta
 }
 
 export const loadTask = (id: string) => loadRecord<Task>("tasks", id)
-export const saveTask = (task: Task) => saveRecord("tasks", task)
 export const listTasks = () => listRecords<Task>("tasks")
+
+/** 任务锁只覆盖本地读改写；最多争用约一秒，不抢占已有锁。 */
+async function withTaskLock<T>(id: string, update: (path: string) => Promise<T>): Promise<T> {
+  const path = recordPath("tasks", id)
+  await mkdir(join(home(), "tasks"), { recursive: true })
+  const lockPath = path + ".lock"
+  for (let attempt = 0; ; attempt++) {
+    let lock
+    try {
+      lock = await open(lockPath, "wx")
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (attempt >= 50) throw new Error(`任务 ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`)
+      await sleep(20)
+      continue
+    }
+    try {
+      return await update(path)
+    } finally {
+      try {
+        await lock.close()
+      } finally {
+        await unlink(lockPath)
+      }
+    }
+  }
+}
+
+async function writeTask(path: string, task: Task): Promise<void> {
+  const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`
+  const file = await open(tmp, "wx")
+  try {
+    try {
+      // 时间递增，让 waitingSince 在同一毫秒内也能区分各次等待。
+      await file.writeFile(serialize(task, Math.max(Date.now(), task.updatedAt + 1, task.waitingSince ?? 0)), "utf8")
+    } finally {
+      await file.close()
+    }
+    await replaceRecord("tasks", tmp, path)
+  } catch (error) {
+    await unlink(tmp)
+    throw error
+  }
+}
+
+/** 仅创建新任务，已有记录不能被初始快照覆盖。 */
+export async function createTask(task: Task): Promise<Task> {
+  return withTaskLock(task.id, async (path) => {
+    if (await loadTask(task.id)) throw new Error(`任务已存在：${task.id}`)
+    await writeTask(path, task)
+    return task
+  })
+}
+
+/** 锁内读取最新任务并局部修改；回调不得执行异步操作，返回 false 表示不写入。 */
+export async function updateTask(id: string, update: (task: Task) => void | boolean): Promise<Task> {
+  return withTaskLock(id, async (path) => {
+    const task = await loadTask(id)
+    if (!task) throw new Error(`没有这个任务：${id}`)
+    if (update(task) !== false) await writeTask(path, task)
+    return task
+  })
+}
 
 export function newWorker(directory: string, title: string): Worker {
   const at = now()
