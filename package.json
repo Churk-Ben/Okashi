@@ -1,6 +1,6 @@
 {
   "name": "@churk_ben/okashi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "连接 supervisor、OpenCode 与 Codex CLI 的胶水层",
   "license": "LicenseRef-MITNC-1.0",
