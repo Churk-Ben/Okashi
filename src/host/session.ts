@@ -24,6 +24,13 @@ export interface OpenCodeMessage {
   text?: string
 }
 
+/** 指定输入 ID 的投递被服务明确拒绝，供调用方与结果未知区分。 */
+export class PromptRejectedError extends SafeError {
+  constructor(readonly status: number) {
+    super(`OpenCode 拒绝投递输入（HTTP ${status}）`)
+  }
+}
+
 /** OpenCode 后台服务的注册文件：OKASHI_OC_SERVICE → 配置里的 host_agent.service_file → XDG 状态目录。 */
 export function serviceFile(configured = ""): string {
   const state = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
@@ -95,7 +102,13 @@ export class HostSession {
     return headers
   }
 
-  private async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  private async call(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    promptReceipt = false,
+  ): Promise<Response> {
     signal?.throwIfAborted()
     let url: URL
     try {
@@ -110,12 +123,15 @@ export class HostSession {
         headers: this.headers(),
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
+        redirect: method === "POST" ? "manual" : undefined,
       })
     } catch {
       signal?.throwIfAborted()
       throw new SafeError("无法连接 OpenCode 服务，请检查服务状态")
     }
     signal?.throwIfAborted()
+    if (promptReceipt && [400, 401, 403, 404, 409].includes(response.status))
+      throw new PromptRejectedError(response.status)
     if (!response.ok) throw new SafeError(`OpenCode 请求失败（HTTP ${response.status}）`)
     return response
   }
@@ -145,8 +161,20 @@ export class HostSession {
     return data.data.id
   }
 
-  async prompt(sessionID: string, text: string): Promise<void> {
-    await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text })
+  async prompt(sessionID: string, text: string, id?: string): Promise<void> {
+    const response = await this.call(
+      "POST",
+      `/api/session/${encodeURIComponent(sessionID)}/prompt`,
+      id === undefined ? { text } : { text, id },
+      undefined,
+      id !== undefined,
+    )
+    if (id === undefined) return
+    const data = (await this.readJSON(response)) as {
+      data?: { id?: unknown; sessionID?: unknown; type?: unknown }
+    } | null
+    if (data?.data?.id !== id || data?.data?.sessionID !== sessionID || data?.data?.type !== "user")
+      throw new SafeError("OpenCode 输入投递回执不符，请核对原生会话；不会自动重新投递")
   }
 
   /** 长轮询直到空闲（204）；超时或取消只结束等待，不代表原生执行已经中止。 */
