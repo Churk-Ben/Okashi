@@ -7,7 +7,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Codex } from "@openai/codex-sdk"
 import { OpenCode } from "../dist/core/opencode.js"
-import { dispatch, waitWorker, watchWorker } from "../dist/core/worker.js"
+import { loadWorker, saveWorker } from "../dist/core/store.js"
+import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } from "../dist/core/worker.js"
 
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "okashi-worker-"))
@@ -33,12 +34,15 @@ async function fixture(t) {
       const next = once(events, "finish")
       async function* stream() {
         yield { type: "thread.started", thread_id: id ?? "thread_1" }
+        yield { type: "turn.started" }
         yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
+        events.emit("started")
         const [text] = await next
         if (!text) {
           yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
           return
         }
+        yield { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } }
         yield { type: "item.completed", item: { type: "agent_message", text } }
         yield { type: "turn.completed" }
       }
@@ -65,7 +69,7 @@ async function fixture(t) {
   return { messages, events, runs, finish, errors }
 }
 
-test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t) => {
+test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧记录回退当前配置", async (t) => {
   const { messages, events, runs, finish, errors } = await fixture(t)
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const first = await dispatch({
@@ -81,6 +85,18 @@ test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t
   assert.equal(runs[0].id, undefined)
   assert.match(runs[0].input, /力工（worker/)
   assert.match(runs[0].input, /先查启动为什么慢。/)
+  assert.deepEqual(first.worker.settings, {
+    model: "",
+    sandboxMode: "workspace-write",
+    approvalPolicy: "never",
+    skipGitRepoCheck: true,
+  })
+  assert.deepEqual(runs[0].options, {
+    workingDirectory: first.worker.directory,
+    sandboxMode: "workspace-write",
+    approvalPolicy: "never",
+    skipGitRepoCheck: true,
+  })
   await assert.rejects(watchWorker({ worker }))
   await assert.rejects(watchWorker({ ...a, afterSeconds: 0 }))
   const other = await import("../dist/core/worker.js?other")
@@ -106,11 +122,23 @@ test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t
   assert.equal(done.saved.status, "done")
   assert.ok(done.text.includes(report))
   assert.ok(done.saved.turns.at(-1).text.includes(report))
+  assert.ok(!JSON.stringify(done).includes("PRIVATE_INTERMEDIATE"))
   assert.ok(!JSON.stringify(done).includes("PRIVATE_KEY"))
   assert.equal((await watchWorker(a)).reply, done.saved.turns.at(-1).text)
   assert.equal(first.worker.status, "running")
-  assert.ok(done.saved.threadID)
+  assert.equal(done.saved.threadID, "thread_1")
 
+  await writeFile(
+    process.env.OKASHI_CONFIG,
+    `[worker_agent]
+initial_prompt = "配置变更后的首轮提示"
+[worker_agent.codex]
+model = "fake-model"
+sandbox_mode = "read-only"
+approval_policy = "on-request"
+skip_git_repo_check = false
+`,
+  )
   const next = { ...b, prompt: "再修掉重复读取。" }
   const results = await Promise.allSettled([dispatch(next), other.dispatch(next)])
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1)
@@ -128,6 +156,8 @@ test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t
   const failed = await finish()
   assert.equal(failed.session, "host_b")
   assert.equal(failed.saved.status, "failed")
+  assert.equal(failed.saved.threadID, done.saved.threadID)
+  assert.deepEqual(failed.saved.settings, done.saved.settings)
   assert.ok(failed.saved.error)
   assert.ok(!JSON.stringify(failed).includes("PRIVATE_ERROR"))
   assert.equal((await watchWorker(b)).worker.status, "failed")
@@ -139,11 +169,29 @@ test("按轮派活、提醒和回传，续派只沿用线程和权限", async (t
   assert.ok(!log.includes("PRIVATE_DELIVERY"))
 
   t.mock.timers.reset()
+  const legacy = await loadWorker(worker)
+  delete legacy.settings
+  await saveWorker(legacy)
   const third = await dispatch({ worker, prompt: "复核" })
   assert.equal(third.worker.opencodeSession, undefined)
+  assert.equal(third.worker.settings, undefined)
+  assert.equal(runs[2].id, done.saved.threadID)
+  assert.equal(runs[2].input, "复核")
+  assert.deepEqual(runs[2].options, {
+    workingDirectory: first.worker.directory,
+    model: "fake-model",
+    sandboxMode: "read-only",
+    approvalPolicy: "on-request",
+    skipGitRepoCheck: false,
+  })
   await assert.rejects(watchWorker(b))
   events.emit("finish", "复核完毕")
   assert.equal((await waitWorker(worker, 2)).reply, "复核完毕")
+  const view = await viewWorker(worker)
+  assert.equal(view.lastPrompt, "复核")
+  assert.equal(view.lastReply, "复核完毕")
+  assert.equal(view.worker.settings, undefined)
+  assert.deepEqual(await recentWorkers(), [view.worker])
   assert.equal(messages.length, 3)
 })
 
@@ -151,7 +199,9 @@ test("执行超时落盘后通知，迟到事件不能改写已续派的结果",
   const { events, messages, runs, finish } = await fixture(t)
   await writeFile(process.env.OKASHI_CONFIG, "[worker_agent]\nturn_timeout_seconds = 1\n")
   t.mock.timers.enable({ apis: ["setTimeout"] })
+  const started = once(events, "started")
   const first = await dispatch({ directory: "E:/fake/project", prompt: "检查", opencodeSession: "host_a" })
+  await started
   const a = { worker: first.worker.id, opencodeSession: "host_a" }
   await watchWorker({ ...a, afterSeconds: 2 })
   const sent = once(events, "sent")
@@ -159,10 +209,13 @@ test("执行超时落盘后通知，迟到事件不能改写已续派的结果",
   await sent
   assert.equal(runs[0].signal.aborted, true)
   assert.equal(messages[0].saved.status, "failed")
+  assert.equal(messages[0].saved.threadID, "thread_1")
   assert.ok(messages[0].saved.error)
   assert.ok(messages[0].text.includes(messages[0].saved.error))
   t.mock.timers.tick(1000)
   await dispatch({ ...a, prompt: "核对已执行的操作" })
+  assert.equal(runs[1].id, messages[0].saved.threadID)
+  assert.equal(runs[1].input, "核对已执行的操作")
   const done = await finish("已核对")
   assert.equal(done.saved.status, "done")
   assert.equal(done.saved.error, undefined)
