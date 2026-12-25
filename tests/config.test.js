@@ -1,15 +1,16 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { loadConfig } from "../dist/entrypoints/config.js"
 import { parseModelRef } from "../dist/host/config.js"
+import { SafeError, safeMessage } from "../dist/infra/safety.js"
 import { composePrompt } from "../dist/infra/validation.js"
 
-async function fixture(t) {
+async function fixture(t, filename = "config.toml") {
   const home = await mkdtemp(join(tmpdir(), "okashi-config-"))
-  const path = join(home, "config.toml")
+  const path = join(home, filename)
   const previous = { OKASHI_HOME: process.env.OKASHI_HOME, OKASHI_CONFIG: process.env.OKASHI_CONFIG }
   process.env.OKASHI_HOME = home
   delete process.env.OKASHI_CONFIG
@@ -26,6 +27,7 @@ async function fixture(t) {
     // 固定递增的修改时间，让同一路径重读不依赖文件系统时钟精度。
     await utimes(path, modifiedAt, modifiedAt++)
     process.env.OKASHI_CONFIG = path
+    return path
   }
 }
 
@@ -167,8 +169,14 @@ command = "other-agent"
   })
 })
 
-test("严格拒绝非法旧配置、未选择的 v2 档案和不支持的启动参数", async (t) => {
-  const configFile = await fixture(t)
+test("严格拒绝非法配置，错误仅携带安全分类和位置", async (t) => {
+  const configFile = await fixture(t, "PRIVATE_CONFIG_PATH.toml")
+  function assertSafeFailure(error, path) {
+    assert.ok(error instanceof SafeError)
+    const diagnostic = [error.message, String(error), safeMessage(error)].join("\n")
+    assert.equal(diagnostic.includes(path), false)
+    assert.equal(diagnostic.includes("PRIVATE_"), false)
+  }
   const valid = `version = 2
 [worker_agent]
 backend = "fake"
@@ -199,9 +207,34 @@ enabled = true
     `${valid}[worker_agent.agents.fake.options]\nmode = 1\n`,
     valid.replace('command = "local-agent"', 'command = "npx"'),
     `${valid.replace('command = "local-agent"', 'command = "pnpm"')}args = ["dlx", "agent"]\n`,
+    `PRIVATE_UNKNOWN_KEY = "PRIVATE_CONFIG_VALUE"\n${valid}`,
+    valid.replaceAll("fake", "PRIVATE_PROFILE_KEY").replace('"local-agent"', '["PRIVATE_CONFIG_VALUE"]'),
   ]
   for (const text of invalid) {
-    await configFile(text)
-    await assert.rejects(loadConfig())
+    const path = await configFile(text)
+    await assert.rejects(loadConfig, (error) => {
+      assertSafeFailure(error, path)
+      const positions = error.message.match(/\d+/g)?.map(Number)
+      assert.ok(positions?.length)
+      assert.ok(positions.every((position) => Number.isSafeInteger(position) && position > 0))
+      return true
+    })
   }
+
+  const syntaxPath = await configFile(
+    'PRIVATE_BEFORE = "PRIVATE_SECRET_BEFORE"\n@\nPRIVATE_AFTER = "PRIVATE_SECRET_AFTER"\n',
+  )
+  await assert.rejects(loadConfig, (error) => {
+    assertSafeFailure(error, syntaxPath)
+    assert.deepEqual(error.message.match(/\d+/g)?.map(Number), [2, 1])
+    return true
+  })
+
+  const unreadablePath = await configFile(valid)
+  await rm(unreadablePath)
+  await mkdir(unreadablePath)
+  await assert.rejects(loadConfig, (error) => {
+    assertSafeFailure(error, unreadablePath)
+    return true
+  })
 })

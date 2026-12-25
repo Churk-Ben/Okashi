@@ -1,6 +1,7 @@
 /** 宿主询问门户：先保存问题，再按等待登记决定是否投递唤醒。 */
 
 import { clampWait } from "../infra/validation.js"
+import { redact, SafeError, safeMessage } from "../infra/safety.js"
 import type { SupervisorDelivery } from "../supervisor/api.js"
 import { findTask } from "./reports.js"
 import { createQuestion, loadQuestion, newQuestion, type Question } from "./store.js"
@@ -34,23 +35,27 @@ export function createQuestions(
     const deadline = Date.now() + clampWait(waitSeconds, options.wait_seconds, options.max_wait_seconds) * 1000
     for (;;) {
       const question = await loadQuestion(questionID)
-      if (!question) throw new Error(`没有这个询问：${questionID}`)
-      if (question.status === "answered") return { question, answer: question.answer ?? "", waiting: false }
-      if (question.status === "failed") throw new Error(`supervisor 没回上来：${question.error ?? "未知原因"}`)
+      if (!question) throw new SafeError(`没有这个询问：${questionID}`)
+      if (question.status === "answered") return { question, answer: redact(question.answer ?? ""), waiting: false }
+      if (question.status === "failed") throw new SafeError("门户未能答复，请核对原询问")
       if (Date.now() >= deadline) return { question, waiting: true }
       await sleep(200)
     }
   }
 
   async function askSupervisor(input: AskInput): Promise<AskResult> {
-    const text = input.question.trim()
-    if (!text) throw new Error("question 不能是空的")
+    const text = redact(input.question.trim())
+    if (!text) throw new SafeError("question 不能是空的")
 
     const task = await findTask(input)
     if (!task)
-      throw new Error("找不到对应的 Okashi 任务：确认这是 supervisor 通过 okashi_delegate 转来的活，或者直接给 task")
+      throw new SafeError(
+        "找不到对应的 Okashi 任务：确认这是 supervisor 通过 okashi_delegate 转来的活，或者直接给 task",
+      )
     if (!task.supervisorSession)
-      throw new Error("这个任务没记下 supervisor 父会话：请 supervisor 调 okashi_delegate 时带上 supervisor_session")
+      throw new SafeError(
+        "这个任务没记下 supervisor 父会话：请 supervisor 调 okashi_delegate 时带上 supervisor_session",
+      )
 
     const question = newQuestion(task.id, task.supervisorSession, text)
     await createQuestion(question)
@@ -62,12 +67,12 @@ export function createQuestions(
         await delivery.deliverQuestion({
           sessionID: task.supervisorSession,
           taskID: task.id,
-          title: task.title,
+          title: redact(task.title),
           questionID: question.id,
           question: question.question,
         })
       } catch (error) {
-        triggerError = (error as Error).message
+        triggerError = safeMessage(error)
       }
     }
 

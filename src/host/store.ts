@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto"
 import { join } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { home } from "../infra/paths.js"
+import { SafeError } from "../infra/safety.js"
 import { readRecord, readRecords, withFileLock, writeRecord } from "../infra/records.js"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
@@ -91,7 +92,7 @@ type Collection = keyof typeof COLLECTIONS
 
 function recordPath(collection: Collection, id: string): string {
   const { pattern } = COLLECTIONS[collection]
-  if (!pattern.test(id)) throw new Error(`记录 ID 不合法：${id}`)
+  if (!pattern.test(id)) throw new SafeError("记录 ID 不合法")
   return join(home(), collection, `${id}.json`)
 }
 
@@ -135,7 +136,7 @@ async function withRecordLock<T>(collection: Collection, id: string, update: (pa
       retries: collection === "workers" ? 0 : 50,
       retryDelayMs: 20,
       busyError: () =>
-        new Error(
+        new SafeError(
           collection === "workers"
             ? `力工 ${id} 的记录正在派活或写回，请用 worker_status 核对；残留锁须核实原进程后处理`
             : `${collection === "tasks" ? "任务" : "询问"} ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`,
@@ -171,7 +172,7 @@ async function writeLockedRecord(
 /** 仅创建新任务，已有记录不能被初始快照覆盖。 */
 export async function createTask(task: Task): Promise<Task> {
   return withRecordLock("tasks", task.id, async (path) => {
-    if (await loadTask(task.id)) throw new Error(`任务已存在：${task.id}`)
+    if (await loadTask(task.id)) throw new SafeError(`任务已存在：${task.id}`)
     await writeLockedRecord("tasks", path, task)
     return task
   })
@@ -181,7 +182,7 @@ export async function createTask(task: Task): Promise<Task> {
 export async function updateTask(id: string, update: (task: Task) => void | boolean): Promise<Task> {
   return withRecordLock("tasks", id, async (path) => {
     const task = await loadTask(id)
-    if (!task) throw new Error(`没有这个任务：${id}`)
+    if (!task) throw new SafeError(`没有这个任务：${id}`)
     if (update(task) !== false) await writeLockedRecord("tasks", path, task)
     return task
   })
@@ -212,7 +213,7 @@ export function workerResumeBlocker(worker: Worker): string | undefined {
 /** 新建时拒绝覆盖已有 ID，避免绕过旧轮次的续派限制。 */
 export async function createWorker(worker: Worker): Promise<void> {
   await withRecordLock("workers", worker.id, async (path) => {
-    if (await loadWorker(worker.id)) throw new Error(`力工已存在：${worker.id}`)
+    if (await loadWorker(worker.id)) throw new SafeError(`力工已存在：${worker.id}`)
     await writeLockedRecord("workers", path, worker)
   })
 }
@@ -235,7 +236,7 @@ export async function saveWorkerTurn(worker: Worker): Promise<void> {
       actual.at !== expected.at ||
       actual.text !== expected.text
     )
-      throw new Error(`力工 ${worker.id} 的轮次已变化，拒绝写回，请用 worker_status 核对`)
+      throw new SafeError(`力工 ${worker.id} 的轮次已变化，拒绝写回，请用 worker_status 核对`)
     await writeLockedRecord("workers", path, worker)
   })
 }
@@ -244,9 +245,9 @@ export async function saveWorkerTurn(worker: Worker): Promise<void> {
 export async function claimWorkerTurn(worker: Worker): Promise<void> {
   await withRecordLock("workers", worker.id, async (path) => {
     const previous = await loadWorker(worker.id)
-    if (!previous) throw new Error(`没有这个力工：${worker.id}`)
+    if (!previous) throw new SafeError(`没有这个力工：${worker.id}`)
     const blocker = workerResumeBlocker(previous)
-    if (blocker) throw new Error(blocker)
+    if (blocker) throw new SafeError(blocker)
     if (
       previous.turns.length !== worker.turns.length - 1 ||
       previous.directory !== worker.directory ||
@@ -255,7 +256,7 @@ export async function claimWorkerTurn(worker: Worker): Promise<void> {
       !isDeepStrictEqual(previous.settings, worker.settings) ||
       !isDeepStrictEqual(previous.effective, worker.effective)
     )
-      throw new Error(`力工 ${worker.id} 的轮次已变化，请用 worker_status 核对`)
+      throw new SafeError(`力工 ${worker.id} 的轮次已变化，请用 worker_status 核对`)
     worker.settlement = undefined
     await writeLockedRecord("workers", path, worker)
   })
@@ -281,7 +282,7 @@ export const listQuestions = () => listRecords<Question>("questions")
 /** 仅创建新询问，已有记录不能被初始快照覆盖。 */
 export async function createQuestion(question: Question): Promise<Question> {
   return withRecordLock("questions", question.id, async (path) => {
-    if (await loadQuestion(question.id)) throw new Error(`询问已存在：${question.id}`)
+    if (await loadQuestion(question.id)) throw new SafeError(`询问已存在：${question.id}`)
     await writeLockedRecord("questions", path, question)
     return question
   })
@@ -291,7 +292,7 @@ export async function createQuestion(question: Question): Promise<Question> {
 export async function updateQuestion(id: string, update: (question: Question) => void | boolean): Promise<Question> {
   return withRecordLock("questions", id, async (path) => {
     const question = await loadQuestion(id)
-    if (!question) throw new Error(`没有这个询问：${id}`)
+    if (!question) throw new SafeError(`没有这个询问：${id}`)
     if (update(question) !== false) await writeLockedRecord("questions", path, question)
     return question
   })

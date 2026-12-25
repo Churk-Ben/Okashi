@@ -1,6 +1,7 @@
 /** 宿主任务：转达、等待、查询和首答处理，按任务绑定原生会话。 */
 
 import { clampWait, composePrompt } from "../infra/validation.js"
+import { redact, rejectCredentials, SafeError, safeMessage } from "../infra/safety.js"
 import type { AnswerResult, DelegateInput, DelegateResult, HostTasks, QuestionDTO, TaskDTO, TaskView } from "./api.js"
 import type { HostConfig } from "./config.js"
 import type { NotifyHost } from "./notify.js"
@@ -22,7 +23,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 function taskDTO(task: Task): TaskDTO {
   return {
     id: task.id,
-    title: task.title,
+    title: redact(task.title),
     directory: task.directory,
     sessionID: task.sessionID,
     hasSupervisor: !!task.supervisorSession,
@@ -34,8 +35,8 @@ function taskDTO(task: Task): TaskDTO {
 function questionDTO(question: Question): QuestionDTO {
   return {
     id: question.id,
-    question: question.question,
-    answer: question.answer,
+    question: redact(question.question),
+    answer: question.answer && redact(question.answer),
   }
 }
 
@@ -66,7 +67,7 @@ async function waitForReply(
   while (Date.now() < deadline) {
     const question = await waitingQuestion(task.id, since)
     const current = await loadTask(task.id)
-    if (!current) throw new Error(`没有这个任务：${task.id}`)
+    if (!current) throw new SafeError(`没有这个任务：${task.id}`)
     checkTurn(current, turn)
     if (question) return { question }
     const recorded = recordedReply(current, turn)
@@ -80,7 +81,7 @@ async function waitForReply(
       throw error
     }
     const reply = latestReply(await session.messages(task.sessionID), since)
-    if (reply) return { reply }
+    if (reply) return { reply: redact(reply) }
     // wait 在会话空闲时会立刻返回；刚发完消息时 Agent 可能还没开始跑，稍等一下再问。
     await sleep(Math.min(500, Math.max(0, deadline - Date.now())))
   }
@@ -92,7 +93,7 @@ function lastSupervisorIndex(task: Task): number {
 }
 
 function checkTurn(task: Task, turn: number): void {
-  if (lastSupervisorIndex(task) !== turn) throw new Error("任务已续接，请用 okashi_status 核对当前轮次")
+  if (lastSupervisorIndex(task) !== turn) throw new SafeError("任务已续接，请用 okashi_status 核对当前轮次")
 }
 
 function recordedReply(task: Task, turn: number) {
@@ -109,7 +110,8 @@ function formatAnswerTrigger(task: Task, question: Question, answer: string): st
 export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: NotifyHost): HostTasks {
   async function delegate(input: DelegateInput): Promise<DelegateResult> {
     const message = input.message.trim()
-    if (!message) throw new Error("message 不能是空的")
+    if (!message) throw new SafeError("message 不能是空的")
+    rejectCredentials(message, input.title)
 
     const host = await loadHost()
     const session = await HostSession.connect(host)
@@ -124,7 +126,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     if (input.task) {
       task = await updateTask(input.task, recordDelegate)
     } else {
-      if (!input.directory) throw new Error("新任务需要 directory：host（宿主智能体）在哪个项目目录里干活")
+      if (!input.directory) throw new SafeError("新任务需要 directory：host（宿主智能体）在哪个项目目录里干活")
       const sessionID = await session.createSession(input.directory, input.title)
       task = newTask(input.directory, sessionID, input.title || summarize(message))
       // 初始提示词只在新会话的第一句话前面带一次，不记进任务轮次。
@@ -149,12 +151,12 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
   /** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */
   async function waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult> {
     let task = await loadTask(taskID)
-    if (!task) throw new Error(`没有这个任务：${taskID}`)
+    if (!task) throw new SafeError(`没有这个任务：${taskID}`)
     const turn = lastSupervisorIndex(task)
     const since = task.turns[turn]?.at ?? task.createdAt
 
     const recorded = recordedReply(task, turn)
-    if (recorded) return { task: taskDTO(task), reply: recorded.text, stillRunning: false }
+    if (recorded) return { task: taskDTO(task), reply: redact(recorded.text), stillRunning: false }
 
     const host = await loadHost()
     const session = await HostSession.connect(host)
@@ -187,7 +189,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     const reply = result.question ? undefined : recordedReply(task, turn)?.text
     return {
       task: taskDTO(task),
-      reply,
+      reply: reply && redact(reply),
       question: result.question ? questionDTO(result.question) : undefined,
       stillRunning: reply === undefined,
     }
@@ -196,10 +198,14 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
   /** 读一个任务（以及它最后两句话），给 okashi_status 用。 */
   async function viewTask(taskID: string): Promise<TaskView> {
     const task = await loadTask(taskID)
-    if (!task) throw new Error(`没有这个任务：${taskID}`)
+    if (!task) throw new SafeError(`没有这个任务：${taskID}`)
     const host = [...task.turns].reverse().find((turn) => turn.role === "host")
     const supervisor = [...task.turns].reverse().find((turn) => turn.role === "supervisor")
-    return { task: taskDTO(task), lastReply: host?.text, lastSupervisor: supervisor?.text }
+    return {
+      task: taskDTO(task),
+      lastReply: host && redact(host.text),
+      lastSupervisor: supervisor && redact(supervisor.text),
+    }
   }
 
   async function recentTasks(limit = 10): Promise<TaskDTO[]> {
@@ -209,17 +215,18 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
   /** 首个落盘的答复生效；仅首次保存后尝试唤醒，重复答复不重投。 */
   async function answerQuestion(questionID: string, answer: string): Promise<AnswerResult> {
     const text = answer.trim()
-    if (!text) throw new Error("answer 不能是空的")
+    if (!text) throw new SafeError("answer 不能是空的")
     let saved = false
     const question = await updateQuestion(questionID, (current) => {
       if (current.status === "answered") {
         if (current.answer?.trim() !== text)
-          throw new Error(
+          throw new SafeError(
             `询问 ${current.id} 已有不同答复；需要更正请用 okashi_delegate 向原 task ${current.taskID} 另行转达`,
           )
         return false
       }
-      if (current.status !== "waiting") throw new Error(`询问 ${current.id} 不在等待答复，不能修改`)
+      if (current.status !== "waiting") throw new SafeError(`询问 ${current.id} 不在等待答复，不能修改`)
+      rejectCredentials(text)
       current.answer = text
       current.status = "answered"
       saved = true
@@ -234,10 +241,10 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
           triggered: false,
           triggerError: `找不到询问所属的任务：${question.taskID}`,
         }
-      await notify(task.sessionID, formatAnswerTrigger(task, question, text))
+      await notify(task.sessionID, redact(formatAnswerTrigger(task, question, text)))
       return { question: questionDTO(question), triggered: true }
     } catch (error) {
-      return { question: questionDTO(question), triggered: false, triggerError: (error as Error).message }
+      return { question: questionDTO(question), triggered: false, triggerError: safeMessage(error) }
     }
   }
 

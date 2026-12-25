@@ -3,6 +3,7 @@
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { SafeError } from "../infra/safety.js"
 import { parseModelRef, type HostConfig } from "./config.js"
 
 export interface ServiceInfo {
@@ -30,17 +31,21 @@ export function serviceFile(configured = ""): string {
 }
 
 export async function findService(configured = ""): Promise<ServiceInfo> {
-  const file = serviceFile(configured)
   let raw: string
   try {
-    raw = await readFile(file, "utf8")
+    raw = await readFile(serviceFile(configured), "utf8")
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(`找不到 OpenCode 后台服务注册文件 ${file}，先确认 OpenCode 在跑`)
-    throw error
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT")
+      throw new SafeError("找不到 OpenCode 后台服务注册信息，请确认 OpenCode 已启动")
+    throw new SafeError("无法读取 OpenCode 后台服务注册信息，请检查访问权限")
   }
-  const info = JSON.parse(raw) as { url?: unknown; password?: unknown }
-  if (typeof info.url !== "string") throw new Error(`OpenCode 服务注册文件里没有 url：${file}`)
+  let info: { url?: unknown; password?: unknown } | null
+  try {
+    info = JSON.parse(raw)
+  } catch {
+    throw new SafeError("OpenCode 服务注册信息格式无效，请检查服务状态")
+  }
+  if (typeof info?.url !== "string") throw new SafeError("OpenCode 服务注册信息格式无效，请检查服务状态")
   return { url: info.url, password: typeof info.password === "string" ? info.password : undefined }
 }
 
@@ -91,7 +96,12 @@ export class HostSession {
   }
 
   private async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    const url = new URL(path, this.service.url)
+    let url: URL
+    try {
+      url = new URL(path, this.service.url)
+    } catch {
+      throw new SafeError("OpenCode 服务地址无效，请检查服务注册信息")
+    }
     let response: Response
     try {
       response = await fetch(url, {
@@ -100,12 +110,24 @@ export class HostSession {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
       })
-    } catch (error) {
-      if (signal?.aborted) throw error
-      throw new Error(`连不上 OpenCode 服务 ${this.service.url}：${(error as Error).message}`)
+    } catch {
+      if (signal?.aborted) {
+        const error = new SafeError("等待 OpenCode 服务响应超时")
+        error.name = "TimeoutError"
+        throw error
+      }
+      throw new SafeError("无法连接 OpenCode 服务，请检查服务状态")
     }
-    if (!response.ok) throw new Error(`OpenCode 请求失败（HTTP ${response.status}）`)
+    if (!response.ok) throw new SafeError(`OpenCode 请求失败（HTTP ${response.status}）`)
     return response
+  }
+
+  private async readJSON(response: Response): Promise<unknown> {
+    try {
+      return await response.json()
+    } catch {
+      throw new SafeError("无法解析 OpenCode 服务响应，请检查接口版本")
+    }
   }
 
   async createSession(directory: string, title?: string): Promise<string> {
@@ -113,7 +135,10 @@ export class HostSession {
     if (title) body.title = title
     if (this.sessionOptions.agent) body.agent = this.sessionOptions.agent
     if (this.sessionOptions.model) body.model = this.sessionOptions.model
-    const data = (await (await this.call("POST", "/api/session", body)).json()) as { data: { id: string } }
+    const data = (await this.readJSON(await this.call("POST", "/api/session", body))) as {
+      data?: { id?: unknown }
+    } | null
+    if (typeof data?.data?.id !== "string") throw new SafeError("OpenCode 服务返回的会话信息无效，请检查接口版本")
     return data.data.id
   }
 
@@ -132,9 +157,10 @@ export class HostSession {
   }
 
   async messages(sessionID: string, limit = 20): Promise<OpenCodeMessage[]> {
-    const data = (await (
-      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`)
-    ).json()) as { data: OpenCodeMessage[] }
+    const data = (await this.readJSON(
+      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`),
+    )) as { data?: unknown } | null
+    if (!Array.isArray(data?.data)) throw new SafeError("OpenCode 服务返回的消息列表无效，请检查接口版本")
     return data.data
   }
 }

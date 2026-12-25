@@ -109,7 +109,10 @@ test("任务和询问创建不覆盖，短锁有界争用，失败清理自有�
 })
 
 test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", async () => {
-  const fake = await startFakeOpenCode({ replyDelayMs: 40 })
+  const fake = await startFakeOpenCode({
+    replyDelayMs: 40,
+    reply: (text) => `收到：${text}\nAuthorization: Bearer PRIVATE_NATIVE`,
+  })
   const client = await openClient(fake)
   try {
     const out = await call(client, "okashi_delegate", {
@@ -128,6 +131,7 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
     assert.match(session.prompts[0], /最近启动好像慢了/)
 
     const record = await taskRecord(fake, id)
+    assert.ok(!JSON.stringify([record, waited]).includes("PRIVATE_NATIVE"))
     assert.equal(record.turns[0].text, "最近启动好像慢了，先看看，别改代码。")
     assert.equal(record.status, "replied")
     assert.equal(record.turns.length, 2)
@@ -221,7 +225,7 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
     assert.equal(session.prompts.length, 1)
 
     await call(host, "supervisor_report", {
-      message: "阶段汇报：已经定位到重复读取配置。",
+      message: "阶段汇报：已经定位到重复读取配置。\nAPI_KEY=PRIVATE_REPORT",
       task: id,
     })
     assert.deepEqual(miyu.versions, [version])
@@ -235,6 +239,7 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
     assert.match(status, /状态：replied/)
     assert.match(status, /最近回话：阶段汇报：已经定位到重复读取配置。/)
     const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
+    assert.ok(!JSON.stringify([miyu.messages, await taskRecord(fake, id), status, waited]).includes("PRIVATE_REPORT"))
     assert.match(waited, /阶段汇报：已经定位到重复读取配置/)
   } finally {
     await host.close()
@@ -369,7 +374,11 @@ test("投递工具保持异步，跨进程首答生效，同答重试不重复�
     })
     const id = out.match(taskID)[0]
 
-    const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task: id, wait_seconds: 5 })
+    const asked = await call(host, "supervisor_ask", {
+      question: "要不要动 X？\nhttps://user:PRIVATE_QUESTION@example.org/",
+      task: id,
+      wait_seconds: 5,
+    })
     const [session] = [...fake.sessions.values()]
     assert.equal(session.done, false)
     const qid = asked.match(/q_[0-9a-f]{8}/)[0]
@@ -377,6 +386,15 @@ test("投递工具保持异步，跨进程首答生效，同答重试不重复�
     assert.equal(miyu.messages[0].session, "01a2a37d-test")
     assert.match(miyu.messages[0].text, /要不要动 X？/)
     assert.match(miyu.messages[0].text, /okashi_answer/)
+    const pendingRecord = await questionRecord(fake, qid)
+    assert.ok(!JSON.stringify([pendingRecord, miyu.messages, asked]).includes("PRIVATE_QUESTION"))
+    const refused = await client.callTool({
+      name: "okashi_answer",
+      arguments: { question: qid, answer: "password=PRIVATE_ANSWER" },
+    })
+    assert.ok(refused.isError)
+    assert.ok(!JSON.stringify(refused).includes("PRIVATE_ANSWER"))
+    assert.deepEqual(await questionRecord(fake, qid), pendingRecord)
 
     answering = true
     const choices = ["  先别动 X\n", "可以动 X"]
@@ -401,6 +419,15 @@ test("投递工具保持异步，跨进程首答生效，同答重试不重复�
     assert.deepEqual(await questionRecord(fake, qid), saved)
     assert.equal(session.prompts.length, 2)
     assert.ok(session.prompts[1].includes(saved.answer))
+    // 旧答复按原文判等，展示时脱敏，不重写旧文件或再次触发通知。
+    const legacy = JSON.stringify({ ...saved, answer: "password=PRIVATE_OLD" })
+    const path = join(fake.home, "questions", qid + ".json")
+    await writeFile(path, legacy)
+    const repeated = await call(other, "okashi_answer", { question: qid, answer: " password=PRIVATE_OLD " })
+    const previous = await call(host, "supervisor_wait", { question: qid, wait_seconds: 0 })
+    assert.ok(!JSON.stringify([repeated, previous]).includes("PRIVATE_OLD"))
+    assert.equal(await readFile(path, "utf8"), legacy)
+    assert.equal(session.prompts.length, 2)
     assert.deepEqual(await readdir(join(fake.home, "questions")), [qid + ".json"])
   } finally {
     answerTrigger.release()
@@ -475,6 +502,13 @@ test("缺 directory 的新任务给出明确报错", async () => {
     const result = await client.callTool({ name: "okashi_delegate", arguments: { message: "看看" } })
     assert.ok(result.isError)
     assert.match(result.content[0].text, /directory/)
+    const unsafe = await client.callTool({
+      name: "okashi_delegate",
+      arguments: { message: "检查", directory: "E:/fake/project", title: "token=PRIVATE_TITLE" },
+    })
+    assert.ok(unsafe.isError)
+    assert.ok(!JSON.stringify(unsafe).includes("PRIVATE_TITLE"))
+    assert.equal(fake.requests.length, 0)
   } finally {
     await client.close()
     await fake.close()
