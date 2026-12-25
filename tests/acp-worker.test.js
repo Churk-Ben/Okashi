@@ -130,6 +130,7 @@ test("新建先保存 ID 与实际选项，拒绝授权且仅拼接最后消息�
   assert.equal(await fake.run({ profile: selected, sessionID, effective, prompt: "续派" }), "收到：续派")
   assert.equal(fake.requests("session/new", after).length, 0)
   assert.equal(fake.requests("session/load", after).length, 0)
+  assert.equal(fake.requests("session/set_config_option", after).length, 0)
   assert.equal(fake.requests("session/resume", after)[0].params.sessionId, sessionID)
   assert.equal(fake.requests("session/prompt", after)[0].params.sessionId, sessionID)
 })
@@ -204,6 +205,7 @@ test("检查点保存失败或保存期间取消均不投递，也不取消尚�
 test("未公布的模型、权限值和未生效的权限设置均在投递前拒绝", { timeout: 5000 }, async (t) => {
   const fake = await fixture(t)
   const profiles = [
+    fake.profile("unknown-default"),
     fake.profile("complete", { model: "unadvertised-model" }),
     fake.profile("complete", { options: { mode: "unadvertised-permission" } }),
     fake.profile("ignore-option", { options: { mode: "workspace-write" } }),

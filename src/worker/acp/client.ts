@@ -229,7 +229,8 @@ export const acpExecutor: WorkerExecutor = {
         requireEffective(state.values, input.effective!)
         requireSelected(state.values, requested)
       }
-      const remaining = new Map(Object.entries(requested))
+      // 续派只核对已恢复的原生设置，避免重复设置触发模式或模型切换。
+      const remaining = new Map(input.sessionID === undefined ? Object.entries(requested) : [])
       while (remaining.size) {
         const id = [...state.choices.keys()].find((key) => remaining.has(key))
         if (id === undefined) throw new WorkerExecutionError("ACP agent 未提供所需配置 ID，请核对模型与选项")
@@ -243,16 +244,20 @@ export const acpExecutor: WorkerExecutor = {
           throw new WorkerExecutionError("ACP agent 未返回设置选择结果，请核对原会话")
         state = readOptions(selected.configOptions)
         requireSelected(state.values, { [id]: value })
-        if (input.sessionID !== undefined) requireEffective(state.values, input.effective!)
         remaining.delete(id)
       }
       requireSelected(state.values, requested)
-      if (init.agentCapabilities?.sessionCapabilities?.options) {
+      const capabilities = init.agentCapabilities
+      if (
+        capabilities?.sessionCapabilities?.options &&
+        (capabilities.loadSession || capabilities.sessionCapabilities.resume)
+      ) {
         const actual = await guarded(agent.request(methods.agent.session.options, { cwd, sessionId: sessionID }))
         const reread = readOptions(actual?.configOptions)
         requireEffective(reread.values, state.values)
         state = reread
       }
+      if (!state.values.model?.trim()) throw new WorkerExecutionError("ACP agent 未提供可确认的 model 选项，已拒绝投递")
       if (input.sessionID !== undefined) requireEffective(state.values, input.effective!)
       effective = state.values
       phase = "ready"

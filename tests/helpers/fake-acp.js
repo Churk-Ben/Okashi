@@ -32,6 +32,7 @@ function persist() {
 }
 
 function configOptions(session) {
+  if (scenario === "unknown-default") return []
   return [
     {
       id: "model",
