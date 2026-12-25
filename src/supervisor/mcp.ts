@@ -4,15 +4,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
 import type { DelegateResult, HostTasks } from "../host/api.js"
 import { packageVersion } from "../infra/package.js"
+import { redact, safeMessage } from "../infra/safety.js"
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean }
 
 function text(value: string): ToolResult {
-  return { content: [{ type: "text", text: value }] }
+  return { content: [{ type: "text", text: redact(value) }] }
 }
 
 function failure(error: unknown): ToolResult {
-  return { content: [{ type: "text", text: `Okashi 出错了：${(error as Error).message}` }], isError: true }
+  return { ...text(`Okashi 出错了：${safeMessage(error)}`), isError: true }
 }
 
 function render(result: DelegateResult, label: string): string {

@@ -2,6 +2,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
+import { redact, safeMessage, SafeError } from "../infra/safety.js"
 import type { createQuestions, AskResult } from "./questions.js"
 import type { createReporter } from "./reports.js"
 import { workerResumeBlocker, type Worker } from "./store.js"
@@ -10,11 +11,11 @@ import type { createAssignments, DispatchResult } from "./assignments.js"
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean }
 
 function text(value: string): ToolResult {
-  return { content: [{ type: "text", text: value }] }
+  return { content: [{ type: "text", text: redact(value) }] }
 }
 
 function failure(error: unknown): ToolResult {
-  return { content: [{ type: "text", text: `出错了：${(error as Error).message}` }], isError: true }
+  return { ...text(`出错了：${safeMessage(error)}`), isError: true }
 }
 
 function harnessDetails(worker: Worker) {
@@ -33,7 +34,7 @@ function render(result: DispatchResult, label: string, watch?: "set" | "cancel")
   const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}，Harness ${harness}，模型 ${model}，原生会话 ${session}，状态 ${worker.status}。`
   if (!result.stillRunning) {
     if (worker.status === "failed")
-      throw new Error(
+      throw new SafeError(
         `${head}失败原因：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
       )
     return `${head}\n${label} 的回话：\n${reply ?? "（没有回话）"}`
