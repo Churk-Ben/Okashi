@@ -8,6 +8,7 @@ import { createConnection, type Socket } from "node:net"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { packageVersion } from "../infra/package.js"
 
 const CONNECT_TIMEOUT_MS = 5000
 const REQUEST_TIMEOUT_MS = 5000
@@ -125,7 +126,7 @@ export async function sendMiyuMessage(sessionID: string, text: string, from = "o
         method: "hello",
         params: {
           protocol: [1, 1],
-          head: { kind: "okashi", version: "0.1.0" },
+          head: { kind: "okashi", version: packageVersion },
           locale: "zh-CN",
           token,
         },

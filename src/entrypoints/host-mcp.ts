@@ -6,11 +6,12 @@ import { registerHostTools } from "../host/mcp.js"
 import { createNotifyHost } from "../host/notify.js"
 import { createQuestions } from "../host/questions.js"
 import { createReporter } from "../host/reports.js"
+import { packageVersion } from "../infra/package.js"
 import { acpExecutor } from "../worker/acp/client.js"
 import { supervisorDelivery } from "../supervisor/delivery.js"
 import { loadConfig } from "./config.js"
 
-const server = new McpServer({ name: "okashi-host", version: "0.1.0" })
+const server = new McpServer({ name: "okashi-host", version: packageVersion })
 const loadSupervisor = async () => (await loadConfig()).supervisor_agent
 const loadWorker = async () => (await loadConfig()).worker_agent
 const notify = createNotifyHost(async () => (await loadConfig()).host_agent)
