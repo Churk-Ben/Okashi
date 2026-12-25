@@ -106,6 +106,7 @@ const COLLECTIONS = {
 } as const
 
 type Collection = keyof typeof COLLECTIONS
+type LockedCollection = "tasks" | "questions"
 
 function recordPath(collection: Collection, id: string): string {
   const { pattern } = COLLECTIONS[collection]
@@ -126,7 +127,7 @@ async function loadRecord<T>(collection: Collection, id: string): Promise<T | un
   }
 }
 
-async function saveRecord<T extends Stamped>(collection: Exclude<Collection, "tasks">, record: T): Promise<void> {
+async function saveRecord<T extends Stamped>(collection: "workers", record: T): Promise<void> {
   const dir = join(home(), collection)
   await mkdir(dir, { recursive: true })
   const path = recordPath(collection, record.id)
@@ -185,10 +186,14 @@ export function newTask(directory: string, sessionID: string, title: string): Ta
 export const loadTask = (id: string) => loadRecord<Task>("tasks", id)
 export const listTasks = () => listRecords<Task>("tasks")
 
-/** 任务锁只覆盖本地读改写；最多争用约一秒，不抢占已有锁。 */
-async function withTaskLock<T>(id: string, update: (path: string) => Promise<T>): Promise<T> {
-  const path = recordPath("tasks", id)
-  await mkdir(join(home(), "tasks"), { recursive: true })
+/** 任务和询问的锁只覆盖本地读改写；最多争用约一秒，不抢占已有锁。 */
+async function withRecordLock<T>(
+  collection: LockedCollection,
+  id: string,
+  update: (path: string) => Promise<T>,
+): Promise<T> {
+  const path = recordPath(collection, id)
+  await mkdir(join(home(), collection), { recursive: true })
   const lockPath = path + ".lock"
   for (let attempt = 0; ; attempt++) {
     let lock
@@ -196,7 +201,10 @@ async function withTaskLock<T>(id: string, update: (path: string) => Promise<T>)
       lock = await open(lockPath, "wx")
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (attempt >= 50) throw new Error(`任务 ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`)
+      if (attempt >= 50)
+        throw new Error(
+          `${collection === "tasks" ? "任务" : "询问"} ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`,
+        )
       await sleep(20)
       continue
     }
@@ -212,17 +220,19 @@ async function withTaskLock<T>(id: string, update: (path: string) => Promise<T>)
   }
 }
 
-async function writeTask(path: string, task: Task): Promise<void> {
+async function writeLockedRecord(collection: LockedCollection, path: string, record: Task | Question): Promise<void> {
   const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`
   const file = await open(tmp, "wx")
   try {
     try {
-      // 时间递增，让 waitingSince 在同一毫秒内也能区分各次等待。
-      await file.writeFile(serialize(task, Math.max(Date.now(), task.updatedAt + 1, task.waitingSince ?? 0)), "utf8")
+      // 任务时间递增，让 waitingSince 在同一毫秒内也能区分各次等待。
+      const updatedAt =
+        "sessionID" in record ? Math.max(Date.now(), record.updatedAt + 1, record.waitingSince ?? 0) : Date.now()
+      await file.writeFile(serialize(record, updatedAt), "utf8")
     } finally {
       await file.close()
     }
-    await replaceRecord("tasks", tmp, path)
+    await replaceRecord(collection, tmp, path)
   } catch (error) {
     await unlink(tmp)
     throw error
@@ -231,19 +241,19 @@ async function writeTask(path: string, task: Task): Promise<void> {
 
 /** 仅创建新任务，已有记录不能被初始快照覆盖。 */
 export async function createTask(task: Task): Promise<Task> {
-  return withTaskLock(task.id, async (path) => {
+  return withRecordLock("tasks", task.id, async (path) => {
     if (await loadTask(task.id)) throw new Error(`任务已存在：${task.id}`)
-    await writeTask(path, task)
+    await writeLockedRecord("tasks", path, task)
     return task
   })
 }
 
 /** 锁内读取最新任务并局部修改；回调不得执行异步操作，返回 false 表示不写入。 */
 export async function updateTask(id: string, update: (task: Task) => void | boolean): Promise<Task> {
-  return withTaskLock(id, async (path) => {
+  return withRecordLock("tasks", id, async (path) => {
     const task = await loadTask(id)
     if (!task) throw new Error(`没有这个任务：${id}`)
-    if (update(task) !== false) await writeTask(path, task)
+    if (update(task) !== false) await writeLockedRecord("tasks", path, task)
     return task
   })
 }
@@ -295,5 +305,23 @@ export function newQuestion(taskID: string, supervisorSession: string, question:
 }
 
 export const loadQuestion = (id: string) => loadRecord<Question>("questions", id)
-export const saveQuestion = (question: Question) => saveRecord("questions", question)
 export const listQuestions = () => listRecords<Question>("questions")
+
+/** 仅创建新询问，已有记录不能被初始快照覆盖。 */
+export async function createQuestion(question: Question): Promise<Question> {
+  return withRecordLock("questions", question.id, async (path) => {
+    if (await loadQuestion(question.id)) throw new Error(`询问已存在：${question.id}`)
+    await writeLockedRecord("questions", path, question)
+    return question
+  })
+}
+
+/** 锁内读取最新询问并局部修改；回调不得执行异步操作，返回 false 表示不写入。 */
+export async function updateQuestion(id: string, update: (question: Question) => void | boolean): Promise<Question> {
+  return withRecordLock("questions", id, async (path) => {
+    const question = await loadQuestion(id)
+    if (!question) throw new Error(`没有这个询问：${id}`)
+    if (update(question) !== false) await writeLockedRecord("questions", path, question)
+    return question
+  })
+}

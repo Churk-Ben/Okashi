@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeMiyu } from "./helpers/fake-miyu.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
-import { createTask, newTask, updateTask } from "../dist/core/store.js"
+import { createQuestion, createTask, newQuestion, newTask, updateTask } from "../dist/core/store.js"
 
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
@@ -35,6 +35,10 @@ async function taskRecord(fake, id) {
   return JSON.parse(await readFile(join(fake.home, "tasks", id + ".json"), "utf8"))
 }
 
+async function questionRecord(fake, id) {
+  return JSON.parse(await readFile(join(fake.home, "questions", id + ".json"), "utf8"))
+}
+
 async function call(client, name, args) {
   const result = await client.callTool({ name, arguments: args })
   const out = result.content.map((part) => part.text ?? "").join("\n")
@@ -56,7 +60,7 @@ function barrier() {
   }
 }
 
-test("任务短锁有界争用，失败保留原记录并清理自有文件", { timeout: 5000 }, async () => {
+test("任务和询问创建不覆盖，短锁有界争用，失败清理自有文件", { timeout: 5000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), "okashi-task-store-"))
   const previous = process.env.OKASHI_HOME
   process.env.OKASHI_HOME = home
@@ -65,6 +69,12 @@ test("任务短锁有界争用，失败保留原记录并清理自有文件", { 
     const path = join(home, "tasks", task.id + ".json")
     const original = await readFile(path, "utf8")
     await assert.rejects(createTask({ ...task, title: "不能覆盖" }))
+    const question = await createQuestion(newQuestion(task.id, "parent-session", "原问题"))
+    const questionPath = join(home, "questions", question.id + ".json")
+    const originalQuestion = await readFile(questionPath, "utf8")
+    await assert.rejects(createQuestion({ ...question, question: "不能覆盖" }))
+    assert.equal(await readFile(questionPath, "utf8"), originalQuestion)
+    assert.deepEqual(await readdir(join(home, "questions")), [question.id + ".json"])
     await writeFile(path + ".tmp", "非本次写入的文件")
     await assert.rejects(
       updateTask(task.id, (current) => {
@@ -317,12 +327,24 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
   }
 })
 
-test("投递工具不公开 wait_seconds，旧调用仍立即返回，门户答复唤醒宿主", async () => {
-  const fake = await startFakeOpenCode({ replyDelayMs: 1500 })
+test("投递工具保持异步，跨进程首答生效，同答重试不重复唤醒", { timeout: 10000 }, async () => {
+  const answerTrigger = barrier()
+  let answering = false
+  let heldTrigger = false
+  const fake = await startFakeOpenCode({
+    replyDelayMs: 1500,
+    async onRequest({ url }) {
+      if (answering && !heldTrigger && url.pathname.endsWith("/prompt")) {
+        heldTrigger = true
+        await answerTrigger.hold()
+      }
+    },
+  })
   await mkdir(fake.home)
   await writeFile(join(fake.home, "config.toml"), "[supervisor_agent]\nask_wait_seconds = 5\n")
   const miyu = await startFakeMiyu()
   const client = await openClient(fake, miyu)
+  const other = await openClient(fake, miyu)
   const host = await openClient(fake, miyu, "host-mcp")
   try {
     for (const [side, send, wait] of [
@@ -351,11 +373,34 @@ test("投递工具不公开 wait_seconds，旧调用仍立即返回，门户答�
     assert.match(miyu.messages[0].text, /要不要动 X？/)
     assert.match(miyu.messages[0].text, /okashi_answer/)
 
-    await call(client, "okashi_answer", { question: qid, answer: "先别动 X" })
+    answering = true
+    const choices = ["  先别动 X\n", "可以动 X"]
+    const pending = [client, other].map((side, index) =>
+      side.callTool({ name: "okashi_answer", arguments: { question: qid, answer: choices[index] } }),
+    )
+    await answerTrigger.reached
+    const saved = await questionRecord(fake, qid)
+    assert.equal(saved.status, "answered")
+
+    // 首次唤醒仍在网络中等待，同答已能取回，不能依赖首次投递结果或继续持锁。
+    await call(client, "okashi_answer", { question: qid, answer: `\n${saved.answer}\t` })
+    assert.deepEqual(await questionRecord(fake, qid), saved)
+    assert.equal(fake.requests.filter((request) => request.path.endsWith("/prompt")).length, 2)
+    answerTrigger.release()
+    const results = await Promise.all(pending)
+    assert.equal(results.filter((result) => !result.isError).length, 1)
+    assert.equal(results.filter((result) => result.isError).length, 1)
+    assert.equal(saved.answer, choices[results.findIndex((result) => !result.isError)].trim())
+    await call(other, "okashi_answer", { question: qid, answer: saved.answer })
+    await call(host, "supervisor_wait", { question: qid, wait_seconds: 0 })
+    assert.deepEqual(await questionRecord(fake, qid), saved)
     assert.equal(session.prompts.length, 2)
-    assert.match(session.prompts[1], /先别动 X/)
+    assert.ok(session.prompts[1].includes(saved.answer))
+    assert.deepEqual(await readdir(join(fake.home, "questions")), [qid + ".json"])
   } finally {
+    answerTrigger.release()
     await host.close()
+    await other.close()
     await client.close()
     await miyu.close()
     await fake.close()
@@ -399,6 +444,13 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
     // 模拟绑定的 OpenCode 会话已不存在。
     fake.sessions.clear()
     await call(client, "okashi_answer", { question, answer: "先别动 X" })
+    const saved = await questionRecord(fake, question)
+    assert.equal(saved.status, "answered")
+    assert.equal(saved.answer, "先别动 X")
+    const prompts = fake.requests.filter((request) => request.path.endsWith("/prompt")).length
+    await call(client, "okashi_answer", { question, answer: "  先别动 X\n" })
+    assert.deepEqual(await questionRecord(fake, question), saved)
+    assert.equal(fake.requests.filter((request) => request.path.endsWith("/prompt")).length, prompts)
     assert.match(await call(host, "supervisor_wait", { question, wait_seconds: 0 }), /先别动 X/)
     const result = await client.callTool({ name: "okashi_delegate", arguments: { task, message: "继续" } })
     assert.ok(result.isError)
