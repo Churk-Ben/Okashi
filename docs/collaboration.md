@@ -1,41 +1,208 @@
-## 怎么协作
+# 协作指南
 
-### 转达和续接
+[返回 README](../README.md) · [配置与迁移](configuration.md)
 
-门户用 `okashi_delegate` 转达，发出后立即返回任务 ID。新任务传项目目录 `directory` 和指令 `message`，续接时传原任务 ID `task` 和新的 `message`。请带上当前 Miyu 会话 ID `supervisor_session`，以便接收宿主的提问和汇报。
+本文说明当前 `nightly` 源码的行为，包清单版本仍为 `0.4.0`。**已发布的 npm `0.4.0` 仍使用旧 Codex SDK / OpenCode HTTP 力工方案**，与这里的 ACP 行为不同，请先核对使用来源。
 
-想找回任务，用 `okashi_list` 列出最近的任务，再用 `okashi_status(task)` 查看状态和最近的回话。
+## 转达和续接
 
-### 派活和验收
+你可以在 Miyu 中让门户转达，也可以直接在 OpenCode 中指挥宿主。门户保留你的目标、限制和授权范围；宿主安排力工并验收，力工只向宿主交付结果。
 
-宿主用 `worker_dispatch` 派活，传项目目录 `directory` 和要求 `prompt`，立即拿到力工 ID。力工干活期间，你可以继续补充要求。力工完成、失败或超时时，派活的宿主会话会收到通知。宿主核对结果后，可以用原力工 ID `worker` 和新的 `prompt` 继续派活。
+门户用 `okashi_delegate` 登记新轮并尝试提交，返回任务 ID 和提交状态，不等待执行结束。新任务传项目目录 `directory` 和指令 `message`，例如：
 
-你也可以说：“如果两分钟还没查完，先告诉我进度。”宿主用 `worker_watch(worker, after_seconds: 120)` 设置一次提醒。到点还没结束，宿主会收到当前进度，可以再设提醒。提前结束就只收结果。
+```json
+{
+  "directory": "/path/to/project",
+  "message": "只读调查启动变慢的原因，不改文件，先给证据和建议。",
+  "title": "调查启动变慢",
+  "supervisor_session": "当前 Miyu 会话 ID"
+}
+```
 
-提醒默认在 60 秒后发给本轮派活的宿主会话。重新设置会覆盖上次提醒，`worker_watch(worker, cancel: true)` 只取消提醒。提醒不会中断力工，也不影响结束通知。
+`supervisor_session` 填实际 Miyu 当前会话 ID，宿主的汇报和提问会发回这里。未登记时无法自动唤醒门户，宿主也无法通过 `supervisor_ask` 向门户提问。续接时省略该字段会沿用已保存的会话，显式传入则更新后续收件会话。
 
-### 汇报、提问和等待
+需要补充要求时，传原任务 ID `task` 和新的 `message`。示例中的路径、档案和 ID 都要替换为实际值：
 
-对门户转来的任务，宿主用 `supervisor_report(message)` 汇报进展和结果。需要确认时，用 `supervisor_ask(question)` 提问，发出后立即返回询问 ID。宿主暂停需要确认的操作，可以继续处理其他工作。汇报和提问都可以用 `task` 指定任务。
+```json
+{
+  "task": "t_a1b2c3d4",
+  "message": "继续刚才的启动问题，把建议按影响大小排序，仍然只读。"
+}
+```
 
-门户用 `okashi_answer(question, answer)` 回答，`question` 填询问 ID，`answer` 填答复。
+用 `okashi_list` 找回最近任务，再用 `okashi_status` 核对本轮状态和回话。提交为 `pending` 或 `unknown` 时，先核对原任务、OpenCode 会话和已有操作，**勿重发同一指令或另建任务重做**。所有提交结果都不会自动重投，明确拒绝会报错并给出任务 ID。
 
-转达、派活和提问成功只表示消息已发出。通常会自动收到回话，需要时也可以主动等：
+`task`、`worker`、`question` 分别是 Okashi 的任务、力工、询问 ID。项目目录、Miyu 父会话、OpenCode 宿主会话和 ACP 力工原生会话也各有用途，不能互换；并行时始终按具体 ID 核对归属。
 
-- 门户用 `okashi_wait(task)` 等宿主回话或提问，传任务 ID。
-- 宿主用 `supervisor_wait(question)` 等门户答复，传询问 ID。
-- 宿主用 `worker_wait(worker)` 等力工回话，传力工 ID。用 `worker_list` 找回 ID，用 `worker_status(worker)` 查看状态。
+## 派活和验收
 
-三个等待工具都可以传 `wait_seconds`，默认配置下等 60 秒，最多可等 300 秒。等待超时不会取消任务，可以用原 ID 继续等。要限制力工单轮执行时长，可设置 `worker_agent.turn_timeout_seconds`，默认不限时。
+宿主先说明方案再派发实现任务或自己修改；门户任务通过 `supervisor_report` 汇报。`worker_dispatch` 新建力工时传绝对项目目录 `directory` 和要求 `prompt`，登记后立即返回力工 ID。必须先用配置 v2 显式启用外部 ACP 档案；`harness` 是档案 ID，省略时使用 `worker_agent.backend`。
 
-## 配置与迁移
+```json
+{
+  "directory": "/path/to/project",
+  "harness": "local",
+  "prompt": "只读核对启动入口和耗时调用，返回文件位置、证据和建议；不改文件、不运行真实服务。"
+}
+```
 
-不建配置文件也能用。需要调整模型、力工权限或等待时长时，参考 [配置示例](config.example.toml) 编辑 `~/.okashi/config.toml`。默认允许力工在项目目录内改文件、运行命令，不会请求审批。只读调查可在 `[worker_agent.codex]` 下设置 `sandbox_mode = "read-only"` 后新建力工。
+只读等权限还需在外部 agent 中落实。Okashi 默认拒绝 ACP 权限请求，不会替 agent 配置原生工具的沙箱。
 
-`OKASHI_HOME` 指定数据目录，默认是 `~/.okashi`。两端应使用同一目录。`OKASHI_CONFIG` 可单独指定配置文件路径。
+完成、失败或执行超时后，Okashi 会尝试通知**本轮派活的 OpenCode 会话**。会话 ID 由 OpenCode 的 MCP 元数据提供，无需作为工具参数传入。续派时通知归属更新为本次派活会话；缺少会话或没收到通知时，用 `worker_wait` 或 `worker_status` 取回结果，用 `worker_list` 找回力工 ID。
 
-### 从旧版迁移
+力工执行或收尾时，不能抢占同一力工续派。你可以先把补充要求交给宿主；宿主等本轮结束、核对结果和收尾状态后，再用原力工 ID 和新指令续派：
 
-- `okashi_delegate`、`supervisor_ask` 和 `worker_dispatch` 会忽略旧调用传入的 `wait_seconds`。请只在等待工具中传入这个参数，并更新使用旧写法的自定义提示词。
-- 旧配置 `host_agent.reply_wait_seconds`、`supervisor_agent.ask_wait_seconds` 和 `worker_agent.dispatch_wait_seconds` 仍能读取，但不再生效，可以删除。
-- 旧力工未记录派活会话时，宿主用 `worker_status` 或 `worker_wait` 取回结果。下一轮从 OpenCode 派活即可接收通知。
+```json
+{
+  "worker": "w_a1b2c3d4",
+  "prompt": "继续核对刚才列出的第一项建议，补齐源码证据，仍然只读。"
+}
+```
+
+续派沿用原目录、ACP 会话和设置。`harness`、`model` 只能在新建时选择；目录或档案已变更也会阻断续派。
+
+ACP 力工必须以 `end_turn` 正常结束，且能确定本轮最后一条助手消息的边界和非空正文。历史回放、中间回复、内部思考和工具输出都不作为最终回话。即使状态为 `done`，宿主仍须核对改动、验证证据和风险，再决定是否验收通过并汇报。
+
+### 中途提醒
+
+你也可以说：“如果两分钟还没查完，先告诉我进度。”宿主用 `worker_watch` 设置一次提醒：
+
+```json
+{
+  "worker": "w_a1b2c3d4",
+  "after_seconds": 120
+}
+```
+
+到点仍在运行才提醒一次，包含已过时长和最近 ACP 事件；提前结束就只发结束通知。默认 60 秒，`after_seconds` 为 1 到 86400 的整数。重设覆盖原提醒，需要时可再设一次。
+
+提醒仅限本轮派活的 OpenCode 会话在同一 `host-mcp` 进程内设置，不跨重启保留。只取消提醒时传：
+
+```json
+{
+  "worker": "w_a1b2c3d4",
+  "cancel": true
+}
+```
+
+`cancel` 与 `after_seconds` 不能同传。取消提醒不会中断力工，也不影响完成、失败、执行超时后的通知或执行时限。
+
+## 汇报、提问和首答
+
+对门户转来的任务，宿主用 `supervisor_report` 汇报方案、进展和验收结果：
+
+```json
+{
+  "task": "t_a1b2c3d4",
+  "message": "已完成只读核对，证据指向启动时的重复扫描。尚未修改；建议先合并扫描，再验证启动耗时。"
+}
+```
+
+遇到影响目标、限制或超出授权的事项，用 `supervisor_ask` 写清问题、影响和必要上下文，保存后立即返回询问 ID。确认前暂停依赖该答复的操作，可以继续独立工作：
+
+```json
+{
+  "task": "t_a1b2c3d4",
+  "question": "是否允许在独立副本运行启动性能检查？确认前继续只读核对。"
+}
+```
+
+两个工具的 `task` 都可省略，此时按当前 OpenCode 会话找任务。直接在 OpenCode 指挥、没有门户任务时，宿主应在当前对话中向你汇报或确认。
+
+汇报和提问先保存，再尝试投递。匹配到本轮有效等待的下一事件时，由该等待调用取回，本次不另推送；否则尝试唤醒登记的 Miyu 父会话。每次 `okashi_wait` 独立登记，匹配不代表门户已经收到，等待结束后也不会主动补发。Miyu 平台会话限制可能改用定时投递，通知不保证即时；没收到时可用 `okashi_wait` 查看已有记录，勿重复提交来催送。
+
+门户用 `okashi_answer` 回答询问：
+
+```json
+{
+  "question": "q_a1b2c3d4",
+  "answer": "允许在独立副本检查，不得修改原项目或使用日常配置、会话。"
+}
+```
+
+**首个成功保存的答复生效**，随后尝试唤醒宿主。去掉首尾空白后，相同答复重试只返回已保存内容，不再次唤醒，也不确认之前是否送达；不同答复会报冲突。需要更正时，用 `okashi_delegate` 带原 `task` 另行说明。唤醒失败不丢失已保存答复，宿主可用 `supervisor_wait` 取回。
+
+## 等待后续消息
+
+- 门户用 `okashi_wait`，传 `task` 等宿主回话或未答询问。
+- 宿主用 `supervisor_wait`，传 `question` 等门户答复。
+- 宿主用 `worker_wait`，传 `worker` 等力工本轮结果。
+
+三个工具都可传 `wait_seconds`。默认配置下等 60 秒，最多 300 秒；默认值和上限可在对应角色配置中调整。等待超时或取消本次 MCP 等待，只结束这次等待，不取消宿主、力工执行或询问，也不会重新投递；可按原 ID 继续查询或等待。
+
+### 用 after 逐条读取
+
+首次查看可不传 `after`：优先返回本轮未答询问，否则重读本轮**首条明确汇报**。因此重复不带游标等待，可能读到同一条汇报。无明确汇报时，才尝试核对本轮原生执行结果。
+
+```json
+{
+  "task": "t_a1b2c3d4",
+  "wait_seconds": 60
+}
+```
+
+`okashi_wait` 返回末尾会独立列出游标，例如：
+
+```text
+after: t_a1b2c3d4:0:1
+```
+
+将 `after:` 后的完整游标值原样传给下一次等待，不要自行拼接：
+
+```json
+{
+  "task": "t_a1b2c3d4",
+  "after": "t_a1b2c3d4:0:1",
+  "wait_seconds": 60
+}
+```
+
+带 `after` 只取同轮游标之后的事件，跳过已答询问；游标不会消费记录，并发等待彼此独立。任务续接后旧轮游标会报错，不带 `after` 重新查看本轮。等不到新事件时游标不推进，取消后也可保留原游标继续等；这不能证明宿主仍在执行、已经收到消息或发生了新的投递。
+
+## 核对状态和收尾
+
+查看任务时，分开核对以下信息：
+
+| 信息               | 如何理解                                                                                                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 本地 `status`      | `open`、`running`、`failed`、`replied` 是本地记录状态。`running` 只表示本地未结；`replied` 表示已有回话，可能只是进展汇报。                                                            |
+| 提交 `submission`  | `accepted` 仅确认指定输入的入队回执；`pending` 是回执待确认，`unknown` 是接收结果未知，须按任务 ID 核对，勿重发；`rejected` 为明确拒绝；`legacy` 为无本轮输入 ID 的旧任务。            |
+| 执行 `execution`   | 缺省为未核对；`succeeded` 表示已核对唯一归属的成功原生回话；`failed`、`interrupted` 不提供残文；`unconfirmed` 表示关联或终态不可靠，只以明确汇报为准。提交回执未确认不能当作执行失败。 |
+| 来源 `replySource` | `report` 为宿主通过 `supervisor_report` 发出的明确汇报，`native` 为核对后的 OpenCode 原生回话；未记录时不能自行推断。两者都不自动代表验收通过。                                        |
+
+本轮没有已保存的回话时，`okashi_wait` 才按原输入 ID 分页核对 OpenCode 消息。两次 `idle` 之间（首次从历史起点算起）只能有这一条输入，结尾必须是 `idle.outcome = succeeded`，最后的助手消息须完整、无错误、以 `stop` 结束且有正文。同一段中插入首答、力工通知等其他输入，或缺少可靠终态时，只采信明确汇报。失败、中断的残文不会交付。
+
+力工的执行时限由 `worker_agent.turn_timeout_seconds` 控制，默认 `0` 不限时，与等待时长和提醒独立。到期会请求 ACP 取消、限时等待原执行终态并清理自有进程，本轮记为失败。宿主退出也只处理本次拥有的力工进程；取消通知、断线或进程退出都不能证明已有副作用已经撤销。
+
+失败后先用 `worker_status` 核对收尾和续派限制。收尾已确认仍须检查实际结果；收尾未确认、仍在执行或收尾、缺少原生会话或设置快照时不能续派。恢复失败不会另建原生会话重投。最近回话若标为“之前轮次”，不能当成本轮结果。
+
+无本轮输入 ID 的 `legacy` 任务不能续接；旧 Codex SDK / OpenCode HTTP 力工记录即使标为 `done` 也仅可查询，不能作为 ACP 会话恢复。先核实原执行和已有操作，再决定是否新建，迁移方式见[配置与迁移](configuration.md)。
+
+## MCP 工具与参数
+
+以下列的是工具调用字段；会话元数据不在参数中。`directory` 虽在接口中可选，**新建任务或力工时必填**，续接时沿用原目录。列表 `limit` 默认 10，最多返回 50 条。
+
+门户（Miyu）使用：
+
+| 工具              | 必填                 | 可选                                               | 用途                                     |
+| ----------------- | -------------------- | -------------------------------------------------- | ---------------------------------------- |
+| `okashi_delegate` | `message`            | `directory`、`task`、`title`、`supervisor_session` | 新建或续接宿主任务，返回 ID 与提交状态。 |
+| `okashi_list`     | —                    | `limit`                                            | 找回最近任务。                           |
+| `okashi_status`   | `task`               | —                                                  | 核对本轮回执、执行判定和回话。           |
+| `okashi_wait`     | `task`               | `wait_seconds`、`after`                            | 等回话或未答询问，返回游标。             |
+| `okashi_answer`   | `question`、`answer` | —                                                  | 保存首答并尝试唤醒宿主。                 |
+
+宿主（OpenCode）使用：
+
+| 工具                | 必填       | 可选                                               | 用途                                            |
+| ------------------- | ---------- | -------------------------------------------------- | ----------------------------------------------- |
+| `worker_dispatch`   | `prompt`   | `directory`、`worker`、`title`、`harness`、`model` | 新建或续派力工；`harness`、`model` 仅新建可选。 |
+| `worker_list`       | —          | `limit`                                            | 找回最近力工。                                  |
+| `worker_status`     | `worker`   | —                                                  | 核对轮次、通知归属、回话和收尾。                |
+| `worker_wait`       | `worker`   | `wait_seconds`                                     | 等本轮力工结果。                                |
+| `worker_watch`      | `worker`   | `after_seconds`、`cancel`                          | 设置一次提醒或取消提醒，两项可选参数互斥。      |
+| `supervisor_report` | `message`  | `task`                                             | 保存方案、进展或验收汇报并尝试投递。            |
+| `supervisor_ask`    | `question` | `task`                                             | 保存询问，立即返回询问 ID。                     |
+| `supervisor_wait`   | `question` | `wait_seconds`                                     | 取回门户对询问的答复。                          |
+
+`title` 用于新建时命名；`model` 使用所选 ACP agent 提供的模型选项 ID。`wait_seconds` 只传给三个等待工具，转达、派活和提问不带等待参数。
