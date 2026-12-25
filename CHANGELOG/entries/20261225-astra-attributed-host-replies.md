@@ -2,7 +2,7 @@
 
 - 日期：2026-12-25
 - 贡献者：Churk_Ben、Astra、Sol（Codex）
-- 关联 PR：待创建
+- 关联 PR：[#38](https://github.com/Churk-Ben/Okashi/pull/38)
 
 ## 变更与兼容性
 
