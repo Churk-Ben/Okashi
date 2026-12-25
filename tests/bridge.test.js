@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, watch, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -241,6 +241,10 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
     const waited = await call(client, "okashi_wait", { task: id, wait_seconds: 1 })
     assert.ok(!JSON.stringify([miyu.messages, await taskRecord(fake, id), status, waited]).includes("PRIVATE_REPORT"))
     assert.match(waited, /阶段汇报：已经定位到重复读取配置/)
+    const question = (await call(host, "supervisor_ask", { task: id, question: "需要继续吗？" })).match(
+      /q_[a-f0-9]{8}/,
+    )[0]
+    assert.ok((await call(client, "okashi_wait", { task: id, wait_seconds: 0 })).includes(question))
   } finally {
     await host.close()
     await client.close()
@@ -250,10 +254,11 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
 })
 
 test("并发等待、续接和汇报保留所有轮次，旧等待不清除新等待或错存原生回复", { timeout: 10000 }, async () => {
+  const cancelled = barrier()
   const first = barrier()
   const old = barrier()
   const latest = barrier()
-  const reads = [first, old, latest]
+  const reads = [cancelled, first, old, latest]
   const nativeReply = (text) => [{ type: "assistant", time: { created: Date.now() }, content: text }]
   const fake = await startFakeOpenCode({
     replyDelayMs: 60000,
@@ -278,6 +283,27 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
       supervisor_session: "parent-session",
     })
     const task = delegated.match(taskID)[0]
+    // 取消 MCP 请求后服务端须自行撤销登记，即使 HTTP 正文还没返回。
+    const controller = new AbortController()
+    const stopped = assert.rejects(
+      client.callTool({ name: "okashi_wait", arguments: { task, wait_seconds: 5 } }, undefined, {
+        signal: controller.signal,
+      }),
+    )
+    await cancelled.reached
+    const changes = watch(join(fake.home, "tasks"), { signal: AbortSignal.timeout(2000) })
+    const cleanup = (async () => {
+      for await (const _ of changes) {
+        const current = await taskRecord(fake, task)
+        if (current.waitingSince === undefined) return current
+      }
+    })()
+    controller.abort()
+    await stopped
+    const afterCancel = await cleanup
+    assert.equal(afterCancel.status, "running")
+    assert.equal(afterCancel.turns.length, 1)
+    cancelled.release(nativeReply("取消后迟到的正文"))
     const firstWait = call(client, "okashi_wait", { task, wait_seconds: 5 })
     await first.reached
     const oldWait = other.callTool({ name: "okashi_wait", arguments: { task, wait_seconds: 5 } })
@@ -329,7 +355,7 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     assert.deepEqual(done.turns, [...continued.turns, { role: "host", text: "当前轮回话", at: done.turns.at(-1).at }])
     assert.deepEqual(await readdir(join(fake.home, "tasks")), [task + ".json"])
   } finally {
-    for (const gate of [first, old, latest]) gate.release([])
+    for (const gate of [cancelled, first, old, latest]) gate.release([])
     await host.close()
     await other.close()
     await client.close()

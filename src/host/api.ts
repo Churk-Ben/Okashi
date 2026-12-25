@@ -56,6 +56,6 @@ export interface HostTasks {
   delegate(input: DelegateInput): Promise<DelegateResult>
   recentTasks(limit?: number): Promise<TaskDTO[]>
   viewTask(taskID: string): Promise<TaskView>
-  waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult>
+  waitTask(taskID: string, waitSeconds?: number, signal?: AbortSignal): Promise<DelegateResult>
   answerQuestion(questionID: string, answer: string): Promise<AnswerResult>
 }

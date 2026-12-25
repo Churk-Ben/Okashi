@@ -12,3 +12,5 @@ const tasks = createHostTasks(loadHost, notify)
 const server = createSupervisorMcp(tasks, async () => (await loadHost()).label)
 
 await server.connect(new StdioServerTransport())
+// SDK 的 stdio 传输未监听输入结束；关闭连接让在途等待收到取消信号。
+process.stdin.once("end", () => void server.close())
