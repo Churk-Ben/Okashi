@@ -321,25 +321,39 @@ async function acceptResult(turn: Turn, messages: OpenCodeMessage[]): Promise<st
 async function cleanup(turn: Turn): Promise<boolean> {
   const { oc, sessionID, inputID } = turn
   const signal = AbortSignal.timeout(2_000)
-  try {
+  const snapshot = async () => {
     const session = await oc.getSession(sessionID, signal)
-    if (ownership(session, turn).nonce !== turn.owner.nonce) return false
-    const state = await activity(oc, sessionID, signal)
-    const pending = state.inbox.find((item) => item.id === inputID)
+    if (ownership(session, turn).nonce !== turn.owner.nonce) fail(errors.session)
+    return { session, ...(await activity(oc, sessionID, signal)) }
+  }
+  try {
+    const before = await snapshot()
+    const pending = before.inbox.find((item) => item.id === inputID)
     if (pending) {
       if (!ownPending(turn, pending)) return false
       await oc.cancelInput(sessionID, inputID, signal)
-      return true
     }
     const messages = await readMessages(oc, sessionID, signal, (message) => message.id === inputID)
-    if (!ownInput(turn, messages.pop()) || messages.some(foreign) || state.inbox.length) return false
-    if (messages.some((message) => message.type === "idle")) return true
-    if (!state.busy || !Number.isFinite(session.time?.busy)) return false
+    // DELETE 对已投递项也是成功空操作，撤回结果须结合历史和新的活动快照确认。
+    const state = pending ? await snapshot() : before
+    const input = messages.pop()
+    if (state.inbox.length) return false
+    if (input?.id !== inputID) {
+      return (
+        !!pending &&
+        !state.busy &&
+        state.session.time?.busy === before.session.time?.busy &&
+        state.session.time?.idle === before.session.time?.idle
+      )
+    }
+    if (!ownInput(turn, input) || messages.some(foreign)) return false
+    if (messages.some((message) => message.type === "idle")) return !pending || !state.busy
+    if (!state.busy || !Number.isFinite(state.session.time?.busy)) return false
     const current = await oc.getSession(sessionID, signal)
     if (
       ownership(current, turn).nonce !== turn.owner.nonce ||
-      current.time?.busy !== session.time?.busy ||
-      current.time?.idle !== session.time?.idle
+      current.time?.busy !== state.session.time?.busy ||
+      current.time?.idle !== state.session.time?.idle
     )
       return false
     const head = await oc.messagePage(sessionID, { signal })
