@@ -19,13 +19,23 @@ export interface WorkerEvent {
   sessionID?: string
 }
 
+/** 首次原生会话身份须等待持久化；其余进度事件同步处理。 */
+export type WorkerEventHandler = (event: WorkerEvent) => void | Promise<void>
+
 export interface WorkerProvider<S> {
   /** 创建力工时保存快照；旧记录缺少快照时按当前配置执行。 */
   snapshot(config: Config, model?: string): S
-  run(input: WorkerRunInput<S>, onEvent: (event: WorkerEvent) => void): Promise<string>
+  run(input: WorkerRunInput<S>, onEvent: WorkerEventHandler): Promise<string>
 }
 
 /** 仅接受 Provider 预设的安全提示；不得传入原始异常、命令或凭证。 */
 export class WorkerProviderError extends Error {
   override name = "WorkerProviderError"
+
+  constructor(
+    message: string,
+    readonly cleanupUnconfirmed = false,
+  ) {
+    super(message)
+  }
 }
