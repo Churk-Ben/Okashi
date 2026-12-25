@@ -1,13 +1,18 @@
 /** Miyu 本机核心：按它的行协议连 `run/socket`，往指定会话发一条别的 agent 的消息（trigger），发完就关连接。 */
 
+import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { createConnection, type Socket } from "node:net"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { promisify } from "node:util"
 
 const CONNECT_TIMEOUT_MS = 5000
 const REQUEST_TIMEOUT_MS = 5000
+const MAX_SCHEDULE_TEXT = 2000
+const execFileAsync = promisify(execFile)
 
 /** Miyu 的数据根，默认 ~/.miyu，和 Miyu 自己一样认 MIYU_HOME。 */
 export function miyuHome(): string {
@@ -143,4 +148,32 @@ export async function sendMiyuMessage(sessionID: string, text: string, from = "o
     socket.end()
     socket.destroy()
   }
+}
+
+/** 平台会话（QQ、Telegram 等）不接受 session.send，改用 Miyu 的定时任务在下分钟给会话投一条消息把它叫醒。 */
+export async function scheduleMiyuMessage(sessionID: string, text: string): Promise<void> {
+  const at = scheduleAt(new Date(Date.now() + 60_000))
+  // 整个消息要作为一个命令行参数传给 miyu，不能超过系统的参数长度上限；完整内容已经落盘，可让门户自己用 Okashi 工具取。
+  const body =
+    text.length > MAX_SCHEDULE_TEXT
+      ? `${text.slice(0, MAX_SCHEDULE_TEXT)}\n\n（内容过长已截断，完整内容已落盘，请用 Okashi 工具查看。）`
+      : text
+  await execFileAsync(miyuBin(), ["schedule", "add", "--session", sessionID, "--at", at, body], {
+    timeout: 10_000,
+    windowsHide: true,
+  })
+}
+
+function scheduleAt(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function miyuBin(): string {
+  if (process.env.MIYU_BIN) return process.env.MIYU_BIN
+  if (process.platform === "win32") {
+    const exe = join(homedir(), "AppData", "Local", "Programs", "Miyu", "current", "miyu.exe")
+    if (existsSync(exe)) return exe
+  }
+  return "miyu"
 }

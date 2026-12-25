@@ -1,6 +1,6 @@
 /** 门户 ↔ 宿主的事件转达：消息先落盘进任务或询问记录，再用 Miyu / OpenCode 现有的会话接口投 trigger，不阻塞当前会话。 */
 
-import { sendMiyuMessage } from "./miyu.js"
+import { scheduleMiyuMessage, sendMiyuMessage } from "./miyu.js"
 import { OpenCode } from "./opencode.js"
 import { listTasks, loadTask, updateTask, type Question, type Task } from "./store.js"
 
@@ -32,7 +32,16 @@ export async function triggerSupervisor(task: Task, text: string): Promise<void>
       "这个任务没记下 supervisor 父会话：请门户调 okashi_delegate 时带上 supervisor_session，宿主的消息才能自动唤醒门户",
     )
   }
-  await sendMiyuMessage(task.supervisorSession, text)
+  try {
+    await sendMiyuMessage(task.supervisorSession, text)
+  } catch (error) {
+    // QQ、Telegram 这类平台会话不让 session.send 直接发消息，改投一条 Miyu 定时任务把会话叫醒。
+    if (/平台会话不能直接发消息|venue_session/.test((error as Error).message)) {
+      await scheduleMiyuMessage(task.supervisorSession, text)
+      return
+    }
+    throw error
+  }
 }
 
 /** 往任务绑定的宿主 OpenCode 会话投一条 trigger；OpenCode 会立即收下，忙时在下一步或下一轮交给宿主。 */
