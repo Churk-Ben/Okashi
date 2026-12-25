@@ -15,61 +15,12 @@ export interface MessagePart {
   text?: string
 }
 
-export interface ModelRef {
-  providerID: string
-  id: string
-  variant?: string
-}
-
-interface OpenCodeOptions {
-  agent?: string
-  model?: ModelRef
-}
-
-export interface OpenCodeSession extends OpenCodeOptions {
-  id: string
-  parentID?: string
-  location?: { directory: string }
-  metadata?: Record<string, unknown>
-  revert?: unknown
-  outcome?: string
-  time?: { busy?: number; idle?: number; archived?: number }
-}
-
 export interface OpenCodeMessage {
   id: string
   type: string
   time?: { created?: number; updated?: number; completed?: number }
   content?: MessagePart[] | string
   text?: string
-  metadata?: Record<string, unknown>
-  agent?: string
-  model?: ModelRef
-  finish?: string
-  outcome?: string
-  error?: { type?: string; status?: number }
-}
-
-export interface OpenCodeInbox {
-  id: string
-  sessionID: string
-  type: string
-  payload?: { text?: string; metadata?: Record<string, unknown> }
-}
-
-export interface OpenCodeMessagePage {
-  data: OpenCodeMessage[]
-  cursor?: { next?: string | null; previous?: string | null }
-}
-
-/** HTTP 状态和结构化错误类型供调用方分类；不保留服务返回的正文。 */
-export class OpenCodeRequestError extends Error {
-  constructor(
-    readonly status: number,
-    readonly errorType?: string,
-  ) {
-    super(`OpenCode 请求失败（HTTP ${status}）`)
-  }
 }
 
 /** OpenCode 后台服务的注册文件：OKASHI_OC_SERVICE → 配置里的 host_agent.service_file → XDG 状态目录。 */
@@ -119,7 +70,10 @@ export function latestReply(messages: OpenCodeMessage[], since: number): string 
 export class HostSession {
   constructor(
     private readonly service: ServiceInfo,
-    private readonly sessionOptions: OpenCodeOptions = {},
+    private readonly sessionOptions: {
+      agent?: string
+      model?: { providerID: string; id: string; variant?: string }
+    } = {},
   ) {}
 
   static async connect(host: HostConfig): Promise<HostSession> {
@@ -150,140 +104,37 @@ export class HostSession {
       if (signal?.aborted) throw error
       throw new Error(`连不上 OpenCode 服务 ${this.service.url}：${(error as Error).message}`)
     }
-    if (!response.ok) {
-      const detail = (await response.json().catch(() => undefined)) as { _tag?: unknown } | undefined
-      throw new OpenCodeRequestError(response.status, typeof detail?._tag === "string" ? detail._tag : undefined)
-    }
+    if (!response.ok) throw new Error(`OpenCode 请求失败（HTTP ${response.status}）`)
     return response
   }
 
-  async createSession(
-    directory: string,
-    title?: string,
-    request: { signal?: AbortSignal; metadata?: Record<string, unknown> } = {},
-  ): Promise<string> {
+  async createSession(directory: string, title?: string): Promise<string> {
     const body: Record<string, unknown> = { location: { directory } }
     if (title) body.title = title
     if (this.sessionOptions.agent) body.agent = this.sessionOptions.agent
     if (this.sessionOptions.model) body.model = this.sessionOptions.model
-    if (request.metadata) body.metadata = request.metadata
-    const data = (await (await this.call("POST", "/api/session", body, request.signal)).json()) as {
-      data: { id: string }
-    }
+    const data = (await (await this.call("POST", "/api/session", body)).json()) as { data: { id: string } }
     return data.data.id
-  }
-
-  async getSession(sessionID: string, signal?: AbortSignal): Promise<OpenCodeSession> {
-    const data = (await (
-      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}`, undefined, signal)
-    ).json()) as {
-      data: OpenCodeSession
-    }
-    return data.data
   }
 
   async prompt(sessionID: string, text: string): Promise<void> {
     await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text })
   }
 
-  /** 保留自定输入 ID，以便在消息投递和网络结果不明时核对同一轮。 */
-  async enqueuePrompt(
-    sessionID: string,
-    input: { id: string; text: string; metadata: Record<string, unknown> },
-    signal?: AbortSignal,
-  ): Promise<OpenCodeInbox> {
-    const data = (await (
-      await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, input, signal)
-    ).json()) as { data: OpenCodeInbox }
-    return data.data
-  }
-
-  /** 长轮询直到空闲（204）；超时或取消只结束等待，不代表原生执行已经中止。 */
-  async waitIdle(sessionID: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
-    const timeout = AbortSignal.timeout(Math.max(1, timeoutMs))
+  /** 长轮询直到空闲（204）；超时只结束等待，不代表原生执行已经中止。 */
+  async waitIdle(sessionID: string, timeoutMs: number): Promise<void> {
     await this.call(
       "POST",
       `/api/experimental/session/${encodeURIComponent(sessionID)}/wait`,
       undefined,
-      signal ? AbortSignal.any([signal, timeout]) : timeout,
+      AbortSignal.timeout(Math.max(1, timeoutMs)),
     )
   }
 
   async messages(sessionID: string, limit = 20): Promise<OpenCodeMessage[]> {
-    return (await this.messagePage(sessionID, { limit })).data
-  }
-
-  async messagePage(
-    sessionID: string,
-    options: { cursor?: string; signal?: AbortSignal; limit?: number } = {},
-  ): Promise<OpenCodeMessagePage> {
-    const query = new URLSearchParams({ limit: String(options.limit ?? 100) })
-    if (options.cursor) query.set("cursor", options.cursor)
-    else query.set("order", "desc")
-    return (await (
-      await this.call(
-        "GET",
-        `/api/session/${encodeURIComponent(sessionID)}/message?${query}`,
-        undefined,
-        options.signal,
-      )
-    ).json()) as Promise<OpenCodeMessagePage>
-  }
-
-  async activeSessions(signal?: AbortSignal): Promise<Record<string, { type: "running" }>> {
-    const data = (await (await this.call("GET", "/api/session/active", undefined, signal)).json()) as {
-      data: Record<string, { type: "running" }>
-    }
-    return data.data
-  }
-
-  async inbox(sessionID: string, signal?: AbortSignal): Promise<OpenCodeInbox[]> {
     const data = (await (
-      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/inbox`, undefined, signal)
-    ).json()) as { data: OpenCodeInbox[] }
-    return data.data
-  }
-
-  async cancelInput(sessionID: string, inputID: string, signal?: AbortSignal): Promise<void> {
-    await this.call(
-      "DELETE",
-      `/api/session/${encodeURIComponent(sessionID)}/inbox/${encodeURIComponent(inputID)}`,
-      undefined,
-      signal,
-    )
-  }
-
-  async interrupt(sessionID: string, signal?: AbortSignal): Promise<boolean> {
-    const data = (await (
-      await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/interrupt?resume=false`, undefined, signal)
-    ).json()) as { interrupted: boolean }
-    return data.interrupted
-  }
-
-  /** 默认选项首次执行后可固定到原生会话，续派沿用已实际使用的选项。 */
-  async selectOptions(sessionID: string, options: OpenCodeOptions, signal?: AbortSignal): Promise<void> {
-    for (const key of ["agent", "model"] as const) {
-      if (options[key] === undefined) continue
-      await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/${key}`, { [key]: options[key] }, signal)
-    }
-  }
-
-  async agents(directory: string, signal?: AbortSignal): Promise<{ id: string }[]> {
-    const query = new URLSearchParams({ "location[directory]": directory })
-    const data = (await (await this.call("GET", `/api/agent?${query}`, undefined, signal)).json()) as {
-      data: { id: string }[]
-    }
-    return data.data
-  }
-
-  async models(
-    directory: string,
-    signal?: AbortSignal,
-  ): Promise<{ id: string; providerID: string; enabled: boolean; variants: { id: string }[] }[]> {
-    const query = new URLSearchParams({ "location[directory]": directory })
-    const data = (await (await this.call("GET", `/api/model?${query}`, undefined, signal)).json()) as {
-      data: { id: string; providerID: string; enabled: boolean; variants: { id: string }[] }[]
-    }
+      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`)
+    ).json()) as { data: OpenCodeMessage[] }
     return data.data
   }
 }

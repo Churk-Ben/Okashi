@@ -5,7 +5,7 @@ import { Command } from "commander"
 
 const program = new Command()
   .name("okashi")
-  .description("连接 supervisor、OpenCode 与 Codex CLI 的命令行入口")
+  .description("连接门户、宿主与 ACP 力工的命令行入口")
   .helpOption("-h, --help", "显示帮助")
   .helpCommand("help [command]", "显示子命令帮助")
 
