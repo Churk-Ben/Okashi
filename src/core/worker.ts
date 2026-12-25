@@ -1,7 +1,7 @@
 /** 力工：按轮派活、提醒和回传 Codex CLI 的执行结果。 */
 
-import { Codex, type ThreadOptions } from "@openai/codex-sdk"
-import { clampWait, composePrompt, loadConfig, type Config } from "./config.js"
+import { codexWorkerProvider } from "../providers/codex.js"
+import { clampWait, composePrompt, loadConfig } from "./config.js"
 import { triggerHost } from "./relay.js"
 import {
   claimWorkerTurn,
@@ -39,28 +39,6 @@ function summarize(text: string): string {
   return first.length > 40 ? first.slice(0, 40) + "…" : first || "未命名力工"
 }
 
-/** 从配置里取一份力工权限快照（创建力工时写入记录）。 */
-function snapshotOf(config: Config): WorkerSettings {
-  const codex = config.worker_agent.codex
-  return {
-    model: codex.model,
-    sandboxMode: codex.sandbox_mode,
-    approvalPolicy: codex.approval_policy,
-    skipGitRepoCheck: codex.skip_git_repo_check,
-  }
-}
-
-/** 默认权限在配置里（worker_agent.codex）：在项目目录里能改文件、跑命令，但不向人申请审批（无人值守）。 */
-function threadOptions(worker: Worker, settings: WorkerSettings): ThreadOptions {
-  return {
-    workingDirectory: worker.directory,
-    skipGitRepoCheck: settings.skipGitRepoCheck,
-    sandboxMode: settings.sandboxMode,
-    approvalPolicy: settings.approvalPolicy,
-    ...(settings.model ? { model: settings.model } : {}),
-  }
-}
-
 interface RunningTurn {
   worker: Worker
   startedAt: number
@@ -82,25 +60,9 @@ function notify(turn: RunningTurn, message: string): void {
   })
 }
 
-/** 只将事件类型和时间用于提醒。按 SDK run 的规则取最后一条助手消息。 */
-async function runCodex(turn: RunningTurn, prompt: string, settings: WorkerSettings, signal: AbortSignal) {
-  const { worker } = turn
-  const codex = new Codex()
-  const options = threadOptions(worker, settings)
-  const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
-  const { events } = await thread.runStreamed(prompt, { signal })
-  let reply = ""
-  for await (const event of events) {
-    signal.throwIfAborted()
-    const type = "item" in event ? `${event.type} (${event.item.type})` : event.type
-    turn.lastEvent = { type, at: Date.now() }
-    if (event.type === "thread.started") worker.threadID = event.thread_id
-    if (event.type === "turn.started") reply = ""
-    if (event.type === "item.completed" && event.item.type === "agent_message") reply = event.item.text
-    if (event.type === "turn.failed") throw new Error("Codex 执行失败")
-  }
-  // 最终回复也可能引用命令输出，过滤常见认证头和密钥。
-  return reply
+/** 最终回复也可能引用命令输出，保存和通知前过滤常见认证头和密钥。 */
+function redactReply(text: string): string {
+  return text
     .trim()
     .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*["']?(?:Bearer|Basic)[ \t]+)[\w+/._~=-]+/gi, "$1[已隐藏]")
     .replace(/\bBearer[ \t]+(?=[\w+/._~=-]*[\d_./+~-])[\w+/._~=-]{10,}/gi, "Bearer [已隐藏]")
@@ -117,7 +79,13 @@ async function execute(turn: RunningTurn, prompt: string, settings: WorkerSettin
   let timer: NodeJS.Timeout | undefined
   let message: string
   try {
-    const run = runCodex(turn, prompt, settings, controller.signal)
+    const run = codexWorkerProvider.run(
+      { directory: worker.directory, threadID: worker.threadID, settings, prompt, signal: controller.signal },
+      (event) => {
+        turn.lastEvent = { type: event.type, at: Date.now() }
+        if (event.threadID !== undefined) worker.threadID = event.threadID
+      },
+    )
     const reply =
       timeoutSeconds > 0
         ? await Promise.race([
@@ -130,9 +98,10 @@ async function execute(turn: RunningTurn, prompt: string, settings: WorkerSettin
             }),
           ])
         : await run
-    worker.turns.push({ role: "worker", text: reply, at: Date.now() })
+    const safeReply = redactReply(reply)
+    worker.turns.push({ role: "worker", text: safeReply, at: Date.now() })
     worker.status = "done"
-    message = `已完成，请验收。力工回话：\n${reply}`
+    message = `已完成，请验收。力工回话：\n${safeReply}`
   } catch {
     // SDK 异常可能包含整段 stderr、命令或认证信息。
     worker.error = controller.signal.aborted
@@ -177,7 +146,7 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   } else {
     if (!input.directory) throw new Error("新力工需要 directory：worker（劳务派遣）在哪个项目目录干活")
     worker = newWorker(input.directory, input.title || summarize(prompt))
-    worker.settings = snapshotOf(config)
+    worker.settings = codexWorkerProvider.snapshot(config)
   }
   // 初始提示词只在新线程的第一句话前面带一次，不记进力工轮次。
   const firstPrompt = worker.threadID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
@@ -196,11 +165,14 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     number: worker.turns.filter((t) => t.role === "host").length,
   }
   running.set(worker.id, turn)
-  void execute(turn, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds).catch(
-    () => {
-      console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
-    },
-  )
+  void execute(
+    turn,
+    firstPrompt,
+    worker.settings ?? codexWorkerProvider.snapshot(config),
+    workerConfig.turn_timeout_seconds,
+  ).catch(() => {
+    console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
+  })
   return result(structuredClone(worker))
 }
 
