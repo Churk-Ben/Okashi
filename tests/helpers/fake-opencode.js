@@ -10,6 +10,7 @@ export const PASSWORD = "okashi-test-password"
 /**
  * @param {{ replyDelayMs?: number, reply?: (text: string) => string,
  *   onRequest?: (request: any) => boolean | Promise<boolean> }} [options]
+ * onRequest 的 disconnect() 只断开当前连接；返回 true 时拦截默认处理，否则继续存储请求。
  */
 export async function startFakeOpenCode(options = {}) {
   const replyDelayMs = options.replyDelayMs ?? 30
@@ -39,8 +40,12 @@ export async function startFakeOpenCode(options = {}) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1")
     const send = (status, body) => {
+      if (res.destroyed) return
       res.writeHead(status, { "content-type": "application/json" })
       res.end(body === undefined ? undefined : JSON.stringify(body))
+    }
+    const disconnect = () => {
+      res.destroy()
     }
 
     const expected = "Basic " + Buffer.from(`opencode:${PASSWORD}`).toString("base64")
@@ -50,7 +55,7 @@ export async function startFakeOpenCode(options = {}) {
     for await (const chunk of req) chunks.push(chunk)
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined
     requests.push({ method: req.method, path: url.pathname, query: url.searchParams, body })
-    if (await options.onRequest?.({ method: req.method, url, body, send })) return
+    if (await options.onRequest?.({ method: req.method, url, body, send, disconnect })) return
 
     if (req.method === "POST" && url.pathname === "/api/session") {
       const id = `ses_fake_${nextID++}`
@@ -80,15 +85,22 @@ export async function startFakeOpenCode(options = {}) {
       session.prompts.push(body.text)
       session.done = false
       clearTimeout(session.timer)
-      const id = `msg_u_${session.messages.length}`
+      const id = body.id ?? `msg_u_${session.messages.length}`
+      const time = { created: Date.now() }
+      const payload = { text: body.text }
+      for (const key of ["files", "agents", "skills", "metadata"]) {
+        if (body[key] !== undefined) payload[key] = body[key]
+      }
       session.messages.push({
         id,
         type: "user",
-        time: { created: Date.now() },
-        text: body.text,
+        time,
+        ...payload,
       })
       session.timer = setTimeout(() => finish(session), replyDelayMs)
-      return send(200, { data: { id } })
+      return send(200, {
+        data: { id, sessionID: session.id, time, type: "user", payload, delivery: body.delivery ?? "steer" },
+      })
     }
 
     if (req.method === "POST" && action === "wait") {

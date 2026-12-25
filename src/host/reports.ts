@@ -41,7 +41,7 @@ export function createReporter(delivery: SupervisorDelivery) {
     const task = await updateTask(found.id, (current) => {
       if (lastSupervisorIndex(current) !== lastSupervisorIndex(found))
         throw new SafeError("任务已续接，请核对当前轮次后再汇报")
-      waiterMatched = appendReply(current, message)
+      waiterMatched = appendReply(current, message, "report")
     })
     if (waiterMatched) return { task, delivered: false, waiterMatched: true }
     try {

@@ -19,7 +19,12 @@ export interface TaskDTO {
   directory: string
   sessionID: string
   hasSupervisor: boolean
+  /** 本地任务状态；running 只表示本地未结，不确认服务接收或原生执行。 */
   status: "open" | "running" | "replied" | "failed"
+  /** 本轮指定输入的提交回执；legacy 表示旧记录没有指定输入 ID，仅供只读查询。 */
+  submission: "pending" | "accepted" | "unknown" | "rejected" | "legacy"
+  /** 展示回话的来源；缺省时不能推断为明确汇报或原生回话。 */
+  replySource?: "report" | "native"
   updatedAt: number
 }
 

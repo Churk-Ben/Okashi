@@ -8,7 +8,7 @@ import type { AnswerResult, DelegateInput, DelegateResult, HostTasks, QuestionDT
 import type { HostConfig } from "./config.js"
 import { readEvent } from "./events.js"
 import type { NotifyHost } from "./notify.js"
-import { HostSession, latestReply } from "./session.js"
+import { HostSession, latestReply, PromptRejectedError } from "./session.js"
 import {
   appendReply,
   createTask,
@@ -18,13 +18,17 @@ import {
   newTask,
   registerWait,
   removeWait,
+  requireInput,
   updateQuestion,
   updateTask,
   type Question,
+  type Submission,
   type Task,
 } from "./store.js"
 
 function taskDTO(task: Task): TaskDTO {
+  const turn = lastSupervisorIndex(task)
+  const input = task.turns[turn]
   return {
     id: task.id,
     title: redact(task.title),
@@ -32,6 +36,8 @@ function taskDTO(task: Task): TaskDTO {
     sessionID: task.sessionID,
     hasSupervisor: !!task.supervisorSession,
     status: task.status,
+    submission: input?.inputID ? (input.submission ?? "pending") : "legacy",
+    replySource: task.turns.slice(turn + 1).findLast((item) => item.role === "host")?.replySource,
     updatedAt: task.updatedAt,
   }
 }
@@ -50,13 +56,15 @@ function summarize(text: string): string {
 }
 
 async function snapshot(task: Task, after?: string): Promise<DelegateResult> {
-  const { cursor, question, reply } = await readEvent(task, after)
+  const { cursor, question, reply, replySource } = await readEvent(task, after)
+  const dto = taskDTO(task)
+  if (reply !== undefined) dto.replySource = replySource
   return {
-    task: taskDTO(task),
+    task: dto,
     cursor,
     question: question && questionDTO(question),
     reply: reply && redact(reply),
-    stillRunning: reply === undefined,
+    stillRunning: dto.submission !== "legacy" && dto.status === "running",
   }
 }
 
@@ -127,10 +135,12 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     const host = await loadHost()
     const session = await HostSession.connect(host)
     let task: Task
+    const inputID = `msg_${randomUUID().replaceAll("-", "")}`
     let firstPrompt = message
     const recordDelegate = (current: Task) => {
+      if (input.task) requireInput(current)
       if (input.supervisorSession !== undefined) current.supervisorSession = input.supervisorSession
-      current.turns.push({ role: "supervisor", text: message, at: Date.now() })
+      current.turns.push({ role: "supervisor", text: message, at: Date.now(), inputID, submission: "pending" })
       current.status = "running"
       current.waits = undefined
     }
@@ -147,16 +157,34 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     }
 
     const turn = lastSupervisorIndex(task)
+    let submission: Submission
+    let rejection: PromptRejectedError | undefined
     try {
-      await session.prompt(task.sessionID, firstPrompt)
+      await session.prompt(task.sessionID, firstPrompt, inputID)
+      submission = "accepted"
     } catch (error) {
-      await updateTask(task.id, (current) => {
-        if (lastSupervisorIndex(current) !== turn || current.status !== "running") return false
-        current.status = "failed"
-      })
-      throw error
+      if (error instanceof PromptRejectedError) rejection = error
+      submission = rejection ? "rejected" : "unknown"
     }
-    return { task: taskDTO(task), stillRunning: true }
+    // 网络期间可能已有汇报或发生续接，只核销对应输入，不能覆盖新一轮的状态。
+    const submitted = task
+    try {
+      task = await updateTask(task.id, (current) => {
+        const original = current.turns[turn]
+        if (original?.inputID !== inputID) throw new SafeError("转达记录已变化")
+        original.submission = submission
+        if (lastSupervisorIndex(current) === turn && current.status === "running" && submission === "rejected")
+          current.status = "failed"
+      })
+    } catch {
+      throw new SafeError(`任务 ${submitted.id} 的提交回执未能保存，请核对原会话，勿重发`)
+    }
+    if (rejection) throw new SafeError(`任务 ${task.id} 本次提交被拒绝：${safeMessage(rejection)}`)
+    if (lastSupervisorIndex(task) !== turn) {
+      submitted.turns[turn].submission = submission
+      task = submitted
+    }
+    return { task: taskDTO(task), stillRunning: task.status === "running" }
   }
 
   /** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */
@@ -175,13 +203,20 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
 
     const initial = await snapshot(task, after)
     signal?.throwIfAborted()
-    if (initial.question || initial.reply !== undefined) return initial
+    if (
+      initial.question ||
+      initial.reply !== undefined ||
+      initial.task.submission === "legacy" ||
+      initial.task.submission === "rejected"
+    )
+      return initial
 
     const host = await loadHost()
     const deadline = started + Math.floor(clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000)
     if (Date.now() >= deadline) return initial
     // 本轮已有回话时只跟踪后续落盘事件，不能重复收录同一份原生正文。
-    const session = recordedReply(task, turn) ? undefined : await HostSession.connect(host)
+    const session =
+      recordedReply(task, turn) || initial.task.submission !== "accepted" ? undefined : await HostSession.connect(host)
     const id = randomUUID()
     const event = task.event
     task = await updateTask(task.id, (current) => {
@@ -202,7 +237,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
         const ownWait = removeWait(current, id)
         if (signal?.aborted || nativeReply === undefined || current.event !== event || recordedReply(current, turn))
           return ownWait
-        appendReply(current, nativeReply)
+        appendReply(current, nativeReply, "native")
       })
     }
     signal?.throwIfAborted()
@@ -214,7 +249,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
   async function viewTask(taskID: string): Promise<TaskView> {
     const task = await loadTask(taskID)
     if (!task) throw new SafeError(`没有这个任务：${taskID}`)
-    const host = [...task.turns].reverse().find((turn) => turn.role === "host")
+    const host = task.turns.slice(lastSupervisorIndex(task) + 1).findLast((turn) => turn.role === "host")
     const supervisor = [...task.turns].reverse().find((turn) => turn.role === "supervisor")
     return {
       task: taskDTO(task),

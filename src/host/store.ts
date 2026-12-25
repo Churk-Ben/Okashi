@@ -9,6 +9,7 @@ import { readRecord, readRecords, withFileLock, writeRecord } from "../infra/rec
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
+export type Submission = "pending" | "accepted" | "unknown" | "rejected"
 
 export interface Turn {
   /** supervisor 是转给 host 的话，host 是 host 的回话，worker 是力工的回话。 */
@@ -17,6 +18,10 @@ export interface Turn {
   at: number
   /** 宿主回话与同一任务的询问共用递增序号。 */
   event?: number
+  /** 只在转达轮次记录发往 OpenCode 的输入 ID 及其提交回执。 */
+  inputID?: string
+  submission?: Submission
+  replySource?: "report" | "native"
 }
 
 interface TaskWait {
@@ -201,6 +206,11 @@ export function lastSupervisorIndex(task: Task): number {
   return task.turns.findLastIndex((turn) => turn.role === "supervisor")
 }
 
+export function requireInput(task: Task): void {
+  if (!task.turns[lastSupervisorIndex(task)]?.inputID)
+    throw new SafeError(`任务 ${task.id} 缺少原生输入 ID，仅可查询；请核实原会话后另建任务`)
+}
+
 /** 只保留本轮有效登记。旧 waitingSince 不标识调用，不能用于抑制唤醒。 */
 function activeWaits(task: Task): TaskWait[] {
   const turn = lastSupervisorIndex(task)
@@ -229,9 +239,10 @@ function hasReceiver(task: Task): boolean {
   return activeWaits(task).some((wait) => wait.nextEvent === task.event)
 }
 
-export function appendReply(task: Task, text: string): boolean {
+export function appendReply(task: Task, text: string, replySource: "report" | "native"): boolean {
+  requireInput(task)
   task.event = (task.event ?? 0) + 1
-  task.turns.push({ role: "host", text, at: Date.now(), event: task.event })
+  task.turns.push({ role: "host", text, at: Date.now(), event: task.event, replySource })
   task.status = "replied"
   return hasReceiver(task)
 }
@@ -347,6 +358,7 @@ export async function createTaskQuestion(found: Task, text: string): Promise<{ q
       lastSupervisorIndex(task) !== lastSupervisorIndex(found)
     )
       throw new SafeError("任务或门户会话已变化，请核对后再提问")
+    requireInput(task)
     const question = newQuestion(task.id, task.supervisorSession, text)
     question.turn = lastSupervisorIndex(task)
     task.event = (task.event ?? 0) + 1
@@ -362,6 +374,11 @@ export async function updateQuestion(id: string, update: (question: Question) =>
   return withRecordLock("questions", id, async (path) => {
     const question = await loadQuestion(id)
     if (!question) throw new SafeError(`没有这个询问：${id}`)
+    if (question.status === "waiting") {
+      const task = await loadTask(question.taskID)
+      if (!task) throw new SafeError("询问所属任务不存在，不能提交答复")
+      requireInput(task)
+    }
     if (update(question) !== false) await writeLockedRecord("questions", path, question)
     return question
   })

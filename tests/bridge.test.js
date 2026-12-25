@@ -132,6 +132,9 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
     assert.match(session.prompts[0], /最近启动好像慢了/)
 
     const record = await taskRecord(fake, id)
+    assert.equal(record.turns[0].submission, "accepted")
+    assert.equal(record.turns[0].inputID, session.messages[0].id)
+    assert.equal(record.turns[1].replySource, "native")
     assert.ok(!JSON.stringify([record, waited]).includes("PRIVATE_NATIVE"))
     assert.equal(record.turns[0].text, "最近启动好像慢了，先看看，别改代码。")
     assert.equal(record.status, "replied")
@@ -156,6 +159,17 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
     assert.equal(fake.sessions.size, 1)
     assert.equal(session.prompts.length, 2)
     assert.equal(session.prompts[1], "只改重复读取配置的地方。")
+    assert.notEqual((await taskRecord(fake, id)).turns[2].inputID, record.turns[0].inputID)
+
+    // 去掉输入身份模拟升级前的任务；读取已保存回话不应触发网络请求或迁移。
+    const path = join(fake.home, "tasks", id + ".json")
+    const legacy = JSON.stringify({ ...record, turns: record.turns.map(({ role, text, at }) => ({ role, text, at })) })
+    await writeFile(path, legacy)
+    const count = fake.requests.length
+    assert.ok((await call(client, "okashi_wait", { task: id })).includes(record.turns[1].text))
+    assert.ok((await client.callTool({ name: "okashi_delegate", arguments: { task: id, message: "继续" } })).isError)
+    assert.equal(fake.requests.length, count)
+    assert.equal(await readFile(path, "utf8"), legacy)
   } finally {
     await client.close()
     await fake.close()
@@ -502,10 +516,20 @@ test("投递工具保持异步，跨进程首答生效，同答重试不重复�
   }
 })
 
-test("唤醒失败仍能取回问题和答复，转达失败则标记任务失败", async () => {
+test("提交前保存输入身份，区分未知与拒绝，迟到回执不覆盖汇报或新轮", async () => {
   const lateFailure = barrier()
+  const received = barrier()
   const fake = await startFakeOpenCode({
-    async onRequest({ url, body, send }) {
+    async onRequest({ url, body, send, disconnect }) {
+      if (url.pathname.endsWith("/prompt") && body.text === "接收后断线") {
+        await received.hold()
+        disconnect()
+        return false
+      }
+      if (url.pathname.endsWith("/prompt") && body.text === "错误回执") {
+        send(200, { data: { type: "user", id: body.id, sessionID: "ses_OTHER" } })
+        return true
+      }
       if (url.pathname.endsWith("/prompt") && body.text === "迟到的失败") {
         await lateFailure.hold()
         send(400, { _tag: "InvalidRequestError" })
@@ -522,6 +546,20 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
       supervisor_session: "missing-session",
     })
     const task = out.match(taskID)[0]
+    const lost = call(client, "okashi_delegate", { task, message: "接收后断线" })
+    await received.reached
+    const pending = (await taskRecord(fake, task)).turns.at(-1)
+    assert.match(pending.inputID, /^msg_/)
+    assert.equal(pending.inputID, fake.requests.at(-1).body.id)
+    assert.equal(pending.submission, "pending")
+    received.release()
+    assert.ok((await lost).includes(task))
+    assert.ok([...fake.sessions.values()][0].messages.some((item) => item.id === pending.inputID))
+    assert.equal((await taskRecord(fake, task)).turns.at(-1).submission, "unknown")
+    await call(client, "okashi_wait", { task, wait_seconds: 0 })
+    assert.equal(fake.requests.filter((r) => r.body?.id === pending.inputID).length, 1)
+    await call(client, "okashi_delegate", { task, message: "错误回执" })
+    assert.equal((await taskRecord(fake, task)).turns.at(-1).submission, "unknown")
     const asked = await call(host, "supervisor_ask", { task, question: "可以动 X 吗？" })
     const question = asked.match(/q_[0-9a-f]{8}/)[0]
     assert.ok((await call(client, "okashi_wait", { task, wait_seconds: 0 })).includes(question))
@@ -534,7 +572,11 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
     const newer = await taskRecord(fake, task)
     lateFailure.release()
     assert.equal((await late).isError, true)
-    assert.deepEqual(await taskRecord(fake, task), newer)
+    const afterLate = await taskRecord(fake, task)
+    assert.equal(afterLate.turns.at(-3).submission, "rejected")
+    assert.deepEqual(afterLate.turns.slice(-2), newer.turns.slice(-2))
+    assert.equal(afterLate.turns.at(-1).replySource, "report")
+    assert.equal(afterLate.status, "replied")
 
     // 模拟绑定的 OpenCode 会话已不存在。
     fake.sessions.clear()
@@ -550,7 +592,9 @@ test("唤醒失败仍能取回问题和答复，转达失败则标记任务失�
     const result = await client.callTool({ name: "okashi_delegate", arguments: { task, message: "继续" } })
     assert.ok(result.isError)
     assert.equal((await taskRecord(fake, task)).status, "failed")
+    assert.equal((await taskRecord(fake, task)).turns.at(-1).submission, "rejected")
   } finally {
+    received.release()
     lateFailure.release()
     await host.close()
     await client.close()
