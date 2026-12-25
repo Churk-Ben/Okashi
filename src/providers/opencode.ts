@@ -4,15 +4,17 @@ import { randomUUID } from "node:crypto"
 import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { isModelRef, parseModelRef } from "../host/config.js"
+import { loadConfig } from "../entrypoints/config.js"
 import {
-  OpenCode,
+  HostSession,
+  findService,
   OpenCodeRequestError,
   messageText,
   type ModelRef,
   type OpenCodeMessage,
   type OpenCodeSession,
   type OpenCodeInbox,
-} from "../core/opencode.js"
+} from "../host/session.js"
 import {
   type OpenCodeWorkerSettings,
   WorkerProviderError,
@@ -55,7 +57,7 @@ interface Ownership extends OpenCodeWorkerSettings {
 }
 interface Turn extends Input {
   sessionID: string
-  oc: OpenCode
+  oc: HostSession
   owner: Ownership
   expected: Options
   inputID: string
@@ -106,7 +108,7 @@ function checkOptions(session: Options, expected: Options, allowImplicitAgent = 
 
 /** 只读到所需输入边界；沿原生游标翻页，不用时间戳或固定历史窗口猜测归属。 */
 async function readMessages(
-  oc: OpenCode,
+  oc: HostSession,
   sessionID: string,
   signal: AbortSignal,
   boundary: (message: OpenCodeMessage) => boolean,
@@ -151,7 +153,12 @@ const ownPending = (turn: Turn, item: OpenCodeInbox) =>
   item.type === "user" &&
   item.payload?.text === turn.prompt
 
-async function checkAvailable(oc: OpenCode, directory: string, options: Options, signal: AbortSignal): Promise<void> {
+async function checkAvailable(
+  oc: HostSession,
+  directory: string,
+  options: Options,
+  signal: AbortSignal,
+): Promise<void> {
   if (options.agent && !(await oc.agents(directory, requestSignal(signal))).some((item) => item.id === options.agent))
     fail(errors.options)
   if (!options.model) return
@@ -166,7 +173,7 @@ async function checkAvailable(oc: OpenCode, directory: string, options: Options,
     fail(errors.options)
 }
 
-async function activity(oc: OpenCode, sessionID: string, signal: AbortSignal) {
+async function activity(oc: HostSession, sessionID: string, signal: AbortSignal) {
   const [active, inbox] = await Promise.all([oc.activeSessions(signal), oc.inbox(sessionID, signal)])
   if (!active || typeof active !== "object" || Array.isArray(active) || !Array.isArray(inbox)) fail(errors.unknown)
   if (sessionID in active && active[sessionID]?.type !== "running") fail(errors.unknown)
@@ -188,7 +195,7 @@ async function prepare(input: Input, onEvent: WorkerEventHandler): Promise<Turn>
     if (sessionID && unsettled.has(sessionID)) fail(errors.unsettled, true)
     if (settings.model && !isModelRef(settings.model)) fail(errors.options)
     const requested = { agent: settings.agent || undefined, model: parseModelRef(settings.model) }
-    const oc = await OpenCode.connect(requested)
+    const oc = new HostSession(await findService((await loadConfig()).host_agent.service_file), requested)
     let created: Ownership | undefined
     if (sessionID === undefined) {
       await checkAvailable(oc, directory, requested, signal)

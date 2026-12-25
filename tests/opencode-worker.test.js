@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { resolve, join } from "node:path"
 import { opencodeWorkerProvider as provider } from "../dist/providers/opencode.js"
 import { WorkerProviderError } from "../dist/worker/api.js"
-import { OpenCode } from "../dist/core/opencode.js"
+import { HostSession } from "../dist/host/session.js"
 import { startFakeOpenCode, PASSWORD } from "./helpers/fake-opencode.js"
 
 const directory = resolve("/tmp/okashi-fake-project")
@@ -51,7 +51,7 @@ test("新建先确认 ID 检查点并隔离宿主，续派保持原生选项，�
       session.messages.at(-2).model = { providerID: "fake", id: "worker", variant: "high" }
     },
   })
-  const host = new OpenCode(
+  const host = new HostSession(
     { url: fake.url, password: PASSWORD },
     { agent: "host", model: { providerID: "host", id: "host" } },
   )
@@ -215,7 +215,7 @@ test("wait 提前返回空闲时继续等本轮；超时只中止自有执行，
       return false
     },
   })
-  const hostID = await new OpenCode({ url: fake.url, password: PASSWORD }).createSession(directory)
+  const hostID = await new HostSession({ url: fake.url, password: PASSWORD }).createSession(directory)
   fake.sessions.get(hostID).done = false
   await assert.rejects(
     run({ signal: controller.signal, hostSessionID: hostID }, (event) => {

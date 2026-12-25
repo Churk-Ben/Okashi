@@ -3,8 +3,7 @@
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { loadConfig } from "../entrypoints/config.js"
-import { parseModelRef } from "../host/config.js"
+import { parseModelRef, type HostConfig } from "./config.js"
 
 export interface ServiceInfo {
   url: string
@@ -117,19 +116,17 @@ export function latestReply(messages: OpenCodeMessage[], since: number): string 
   return undefined
 }
 
-export class OpenCode {
+export class HostSession {
   constructor(
     private readonly service: ServiceInfo,
     private readonly sessionOptions: OpenCodeOptions = {},
   ) {}
 
-  /** 显式传选项时仅复用服务发现，不继承宿主的 agent 或 model。 */
-  static async connect(options?: OpenCodeOptions): Promise<OpenCode> {
-    const { host_agent: host } = await loadConfig()
-    return new OpenCode(
-      await findService(host.service_file),
-      options ?? { agent: host.opencode.agent || undefined, model: parseModelRef(host.opencode.model) },
-    )
+  static async connect(host: HostConfig): Promise<HostSession> {
+    return new HostSession(await findService(host.service_file), {
+      agent: host.opencode.agent || undefined,
+      model: parseModelRef(host.opencode.model),
+    })
   }
 
   private headers(): Record<string, string> {

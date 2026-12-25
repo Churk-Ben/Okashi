@@ -1,4 +1,4 @@
-/** Miyu 本机核心：按它的行协议连 `run/socket`，往指定会话发一条别的 agent 的消息（trigger），发完就关连接。 */
+/** Miyu 私有客户端：按行协议连接本机核心，向指定会话投递 trigger，并提供平台会话的定时投递。 */
 
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
