@@ -6,9 +6,22 @@ import { readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Codex } from "@openai/codex-sdk"
-import { OpenCode } from "../dist/core/opencode.js"
+import { HostSession } from "../dist/host/session.js"
+import { loadConfig } from "../dist/entrypoints/config.js"
+import { createNotifyHost } from "../dist/host/notify.js"
+import { codexWorkerProvider } from "../dist/providers/codex.js"
+import { opencodeWorkerProvider } from "../dist/providers/opencode.js"
 import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/host/store.js"
-import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } from "../dist/core/worker.js"
+import { createAssignments } from "../dist/host/assignments.js"
+
+const assignments = () =>
+  createAssignments(
+    async () => (await loadConfig()).worker_agent,
+    createNotifyHost(async () => (await loadConfig()).host_agent),
+    codexWorkerProvider,
+    opencodeWorkerProvider,
+  )
+const { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } = assignments()
 
 const modelErrorEvent = {
   type: "error",
@@ -70,7 +83,7 @@ async function fixture(t, beforeIdentity) {
   }
   t.mock.method(Codex.prototype, "startThread", (options) => thread(undefined, options))
   t.mock.method(Codex.prototype, "resumeThread", thread)
-  t.mock.method(OpenCode, "connect", async () => ({
+  t.mock.method(HostSession, "connect", async () => ({
     async prompt(session, text) {
       const id = text.match(/w_[0-9a-f]{8}/)[0]
       const saved = JSON.parse(readFileSync(join(home, "workers", id + ".json"), "utf8"))
@@ -99,12 +112,12 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   const first = await dispatch({
     prompt: "先查启动为什么慢。",
     directory: "E:/fake/project",
-    opencodeSession: "host_a",
+    hostSessionID: "host_a",
   })
   await started
   const worker = first.worker.id
-  const a = { worker, opencodeSession: "host_a" }
-  const b = { worker, opencodeSession: "host_b" }
+  const a = { worker, hostSessionID: "host_a" }
+  const b = { worker, hostSessionID: "host_b" }
   assert.equal(first.stillRunning, true)
   assert.equal(first.worker.harness, "codex")
   const active = (await viewWorker(worker)).worker
@@ -128,7 +141,7 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   })
   await assert.rejects(watchWorker({ worker }))
   await assert.rejects(watchWorker({ ...a, afterSeconds: 0 }))
-  const other = await import("../dist/core/worker.js?other")
+  const other = assignments()
   await assert.rejects(other.watchWorker(a))
   await Promise.all([watchWorker({ ...a, afterSeconds: 1 }), watchWorker(a)])
   await assert.rejects(watchWorker({ ...b, cancel: true }))
@@ -227,7 +240,7 @@ skip_git_repo_check = false
 
   // 隔离夹具还原已确认的失败，验证正常续派，再以成功结果模拟旧 done 记录。
   await writeFixture(failed.saved)
-  const resumed = await dispatch({ worker, prompt: "确认收尾后复核", opencodeSession: "host_a" })
+  const resumed = await dispatch({ worker, prompt: "确认收尾后复核", hostSessionID: "host_a" })
   assert.equal(resumed.worker.settlement, undefined)
   assert.equal(resumed.worker.error, undefined)
   assert.equal(runs[2].id, failed.saved.threadID)
@@ -280,9 +293,9 @@ test("执行超时持久阻断续派，迟到事件不改写终态或另建力�
   await writeFile(process.env.OKASHI_CONFIG, "[worker_agent]\nturn_timeout_seconds = 1\n")
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const started = once(events, "started")
-  const first = await dispatch({ directory: "E:/fake/project", prompt: "检查", opencodeSession: "host_a" })
+  const first = await dispatch({ directory: "E:/fake/project", prompt: "检查", hostSessionID: "host_a" })
   await started
-  const a = { worker: first.worker.id, opencodeSession: "host_a" }
+  const a = { worker: first.worker.id, hostSessionID: "host_a" }
   await watchWorker({ ...a, afterSeconds: 2 })
   const sent = once(events, "sent")
   t.mock.timers.tick(1000)
@@ -307,7 +320,7 @@ test("执行超时持久阻断续派，迟到事件不改写终态或另建力�
   const fresh = await dispatch({
     directory: first.worker.directory,
     prompt: "独立核对已有操作",
-    opencodeSession: "host_a",
+    hostSessionID: "host_a",
   })
   await freshStarted
   assert.notEqual(runs[1].threadID, runs[0].threadID)
@@ -327,7 +340,7 @@ test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给�
   const create = {
     directory: "E:/fake/project",
     prompt: "检查",
-    opencodeSession: "host_a",
+    hostSessionID: "host_a",
     harness: "codex",
     model: "chosen-model",
   }
