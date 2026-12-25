@@ -14,6 +14,7 @@ export async function startFakeMiyu() {
   const socketPath =
     process.platform === "win32" ? `\\\\.\\pipe\\okashi-fake-miyu-${randomUUID()}` : join(run, "core.sock")
   const messages = []
+  const versions = []
   const sockets = new Set()
 
   const server = createServer((socket) => {
@@ -41,6 +42,7 @@ export async function startFakeMiyu() {
             reply({ error: { code: -32001, message: "bad token", data: { reason: "bad_token" } } })
             continue
           }
+          versions.push(request.params?.head?.version)
           reply({
             result: {
               protocol: 1,
@@ -77,6 +79,7 @@ export async function startFakeMiyu() {
     home,
     token,
     messages,
+    versions,
     async close() {
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))

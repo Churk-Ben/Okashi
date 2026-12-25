@@ -3,8 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { z } from "zod"
 import type { DelegateResult, HostTasks } from "../host/api.js"
-
-const VERSION = "0.1.0"
+import { packageVersion } from "../infra/package.js"
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean }
 
@@ -34,7 +33,7 @@ function render(result: DelegateResult, label: string): string {
 }
 
 export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => Promise<string>): McpServer {
-  const server = new McpServer({ name: "okashi", version: VERSION })
+  const server = new McpServer({ name: "okashi", version: packageVersion })
 
   server.registerTool(
     "okashi_delegate",

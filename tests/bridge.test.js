@@ -199,6 +199,7 @@ test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续�
 })
 
 test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
+  const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   const fake = await startFakeOpenCode({ replyDelayMs: 1000 })
   await mkdir(fake.home)
   await writeFile(join(fake.home, "config.toml"), "[host_agent]\nreply_wait_seconds = 5\n")
@@ -206,6 +207,9 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
   const client = await openClient(fake, miyu)
   const host = await openClient(fake, miyu, "host-mcp")
   try {
+    assert.equal(client.getServerVersion()?.version, version)
+    assert.equal(host.getServerVersion()?.version, version)
+
     const out = await call(client, "okashi_delegate", {
       message: "查一下启动慢的原因。",
       directory: "E:/fake/project",
@@ -220,6 +224,7 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
       message: "阶段汇报：已经定位到重复读取配置。",
       task: id,
     })
+    assert.deepEqual(miyu.versions, [version])
     assert.equal(miyu.messages.length, 1)
     assert.equal(miyu.messages[0].session, "01a2a37d-test")
     assert.equal(miyu.messages[0].from, "okashi")
