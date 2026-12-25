@@ -96,6 +96,7 @@ export class HostSession {
   }
 
   private async call(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    signal?.throwIfAborted()
     let url: URL
     try {
       url = new URL(path, this.service.url)
@@ -111,23 +112,25 @@ export class HostSession {
         signal,
       })
     } catch {
-      if (signal?.aborted) {
-        const error = new SafeError("等待 OpenCode 服务响应超时")
-        error.name = "TimeoutError"
-        throw error
-      }
+      signal?.throwIfAborted()
       throw new SafeError("无法连接 OpenCode 服务，请检查服务状态")
     }
+    signal?.throwIfAborted()
     if (!response.ok) throw new SafeError(`OpenCode 请求失败（HTTP ${response.status}）`)
     return response
   }
 
-  private async readJSON(response: Response): Promise<unknown> {
+  private async readJSON(response: Response, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted()
+    let data: unknown
     try {
-      return await response.json()
+      data = await response.json()
     } catch {
+      signal?.throwIfAborted()
       throw new SafeError("无法解析 OpenCode 服务响应，请检查接口版本")
     }
+    signal?.throwIfAborted()
+    return data
   }
 
   async createSession(directory: string, title?: string): Promise<string> {
@@ -146,19 +149,26 @@ export class HostSession {
     await this.call("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text })
   }
 
-  /** 长轮询直到空闲（204）；超时只结束等待，不代表原生执行已经中止。 */
-  async waitIdle(sessionID: string, timeoutMs: number): Promise<void> {
+  /** 长轮询直到空闲（204）；超时或取消只结束等待，不代表原生执行已经中止。 */
+  async waitIdle(sessionID: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    const timeout = AbortSignal.timeout(Math.max(1, timeoutMs))
     await this.call(
       "POST",
       `/api/experimental/session/${encodeURIComponent(sessionID)}/wait`,
       undefined,
-      AbortSignal.timeout(Math.max(1, timeoutMs)),
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
     )
   }
 
-  async messages(sessionID: string, limit = 20): Promise<OpenCodeMessage[]> {
+  async messages(sessionID: string, limit = 20, signal?: AbortSignal): Promise<OpenCodeMessage[]> {
     const data = (await this.readJSON(
-      await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`),
+      await this.call(
+        "GET",
+        `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`,
+        undefined,
+        signal,
+      ),
+      signal,
     )) as { data?: unknown } | null
     if (!Array.isArray(data?.data)) throw new SafeError("OpenCode 服务返回的消息列表无效，请检查接口版本")
     return data.data

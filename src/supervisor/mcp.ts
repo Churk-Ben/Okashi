@@ -116,15 +116,15 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
     {
       title: "等 host 的回话",
       description:
-        "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）；平时不用它，host 汇报和提问会自动唤醒门户。之前已经收到的就直接返回。",
+        "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）。优先返回本轮未答询问；取消或超时只结束本次等待。平时由 host 汇报和提问自动唤醒门户。",
       inputSchema: {
         task: z.string().describe("任务 ID"),
         wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
       },
     },
-    async ({ task, wait_seconds }) => {
+    async ({ task, wait_seconds }, { signal }) => {
       try {
-        return text(render(await hostTasks.waitTask(task, wait_seconds), await loadHostLabel()))
+        return text(render(await hostTasks.waitTask(task, wait_seconds, signal), await loadHostLabel()))
       } catch (error) {
         return failure(error)
       }
