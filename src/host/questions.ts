@@ -5,7 +5,7 @@ import { clampWait } from "../infra/validation.js"
 import { redact, SafeError, safeMessage } from "../infra/safety.js"
 import type { SupervisorDelivery } from "../supervisor/api.js"
 import { findTask } from "./reports.js"
-import { createQuestion, loadQuestion, newQuestion, type Question } from "./store.js"
+import { createTaskQuestion, loadQuestion, type Question } from "./store.js"
 
 export interface AskInput {
   /** 要问 supervisor 的具体问题，带上判断需要的最小上下文。 */
@@ -20,6 +20,8 @@ export interface AskResult {
   question: Question
   answer?: string
   waiting: boolean
+  /** 询问落盘时匹配到本轮有效等待，不表示门户已经取回。 */
+  waiterMatched?: boolean
   /** 投 trigger 失败时的原因；问题已经落盘，可以让门户之后用 okashi_wait 查看。 */
   triggerError?: string
 }
@@ -66,23 +68,20 @@ export function createQuestions(
         "这个任务没记下 supervisor 父会话：请 supervisor 调 okashi_delegate 时带上 supervisor_session",
       )
 
-    const question = newQuestion(task.id, task.supervisorSession, text)
-    await createQuestion(question)
+    const { question, waiting: waiterMatched } = await createTaskQuestion(task, text)
+    if (waiterMatched) return { question, waiting: true, waiterMatched: true }
 
     let triggerError: string | undefined
-    // 门户正在 okashi_wait 里等时，由等待方直接带回询问，避免重复唤醒。
-    if (task.waitingSince === undefined) {
-      try {
-        await delivery.deliverQuestion({
-          sessionID: task.supervisorSession,
-          taskID: task.id,
-          title: redact(task.title),
-          questionID: question.id,
-          question: question.question,
-        })
-      } catch (error) {
-        triggerError = safeMessage(error)
-      }
+    try {
+      await delivery.deliverQuestion({
+        sessionID: question.supervisorSession,
+        taskID: task.id,
+        title: redact(task.title),
+        questionID: question.id,
+        question: question.question,
+      })
+    } catch (error) {
+      triggerError = safeMessage(error)
     }
 
     return { question, waiting: true, triggerError }

@@ -8,8 +8,11 @@ import { redact, safeMessage } from "../infra/safety.js"
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean }
 
-function text(value: string): ToolResult {
-  return { content: [{ type: "text", text: redact(value) }] }
+function text(value: string, cursor?: string): ToolResult {
+  const body = redact(value)
+  // 正文与游标分别脱敏，避免正文中的未闭合敏感块吞掉独立游标行。
+  const content = cursor === undefined ? body : `${body}\nafter: ${redact(cursor)}`
+  return { content: [{ type: "text", text: content }] }
 }
 
 function failure(error: unknown): ToolResult {
@@ -26,7 +29,9 @@ function render(result: DelegateResult, label: string): string {
       `请直接用 okashi_answer 回答它（question: "${question.id}", answer: "你的答复"）；答完可以再用 okashi_wait 等 ${label} 的结果。`
     )
   }
-  if (reply) return `${head}\n${label} 的回话：\n${reply}`
+  if (reply !== undefined) return `${head}\n${label} 的回话：\n${reply}`
+  if (result.cursor !== undefined)
+    return `${head}\n本次等待未取得新汇报或未答询问；游标未推进，可带 after 继续等待，或用 okashi_status 查看状态。`
   const wake = task.hasSupervisor
     ? `${label} 汇报或提问时会自动唤醒门户`
     : `没记下 supervisor_session，${label} 汇报时没法自动唤醒门户`
@@ -65,7 +70,7 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
           title,
           supervisorSession: supervisor_session,
         })
-        return text(render(result, await loadHostLabel()))
+        return text(render(result, await loadHostLabel()), result.cursor)
       } catch (error) {
         return failure(error)
       }
@@ -116,15 +121,21 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
     {
       title: "等 host 的回话",
       description:
-        "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）。优先返回本轮未答询问；取消或超时只结束本次等待。平时由 host 汇报和提问自动唤醒门户。",
+        "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）。" +
+        "不传 after 时优先返回本轮未答询问，否则重读本轮首条汇报。" +
+        "传 after 时只取游标之后的同轮事件，跳过已答询问，拒绝旧轮游标。" +
+        "返回的 after 独立行可用于下次等待；等待超时游标不推进，取消或超时只结束本次等待，不取消宿主执行。" +
+        "并发等待彼此独立，消息仅由匹配本轮有效等待的调用取回，不主动重发。平时由 host 汇报和提问自动唤醒门户。",
       inputSchema: {
         task: z.string().describe("任务 ID"),
         wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
+        after: z.string().optional().describe("原样传入上一条结果独立行中的 after 游标，只等待同轮后续事件；不传则重读"),
       },
     },
-    async ({ task, wait_seconds }, { signal }) => {
+    async ({ task, wait_seconds, after }, { signal }) => {
       try {
-        return text(render(await hostTasks.waitTask(task, wait_seconds, signal), await loadHostLabel()))
+        const result = await hostTasks.waitTask(task, wait_seconds, signal, after)
+        return text(render(result, await loadHostLabel()), result.cursor)
       } catch (error) {
         return failure(error)
       }

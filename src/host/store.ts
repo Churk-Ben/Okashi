@@ -15,6 +15,15 @@ export interface Turn {
   role: "supervisor" | "host" | "worker"
   text: string
   at: number
+  /** 宿主回话与同一任务的询问共用递增序号。 */
+  event?: number
+}
+
+interface TaskWait {
+  id: string
+  turn: number
+  nextEvent: number
+  expiresAt: number
 }
 
 export interface Task {
@@ -26,8 +35,8 @@ export interface Task {
   sessionID: string
   /** 派这个任务给 host 的 supervisor 父会话；host 问小决策时回到这里。 */
   supervisorSession?: string
-  /** okashi_wait 开始等待的时间；这时 host 的汇报和提问由等待方直接带回。 */
-  waitingSince?: number
+  event?: number
+  waits?: TaskWait[]
   status: TaskStatus
   createdAt: number
   updatedAt: number
@@ -66,6 +75,8 @@ export type QuestionStatus = "waiting" | "answered" | "failed"
 export interface Question {
   id: string
   taskID: string
+  turn?: number
+  event?: number
   supervisorSession: string
   question: string
   status: QuestionStatus
@@ -156,9 +167,7 @@ async function writeLockedRecord(
   await writeRecord(path, {
     temporaryPath: tmp,
     serialize: () => {
-      // 任务时间递增，让 waitingSince 在同一毫秒内也能区分各次等待。
-      const updatedAt =
-        "sessionID" in record ? Math.max(Date.now(), record.updatedAt + 1, record.waitingSince ?? 0) : Date.now()
+      const updatedAt = "sessionID" in record ? Math.max(Date.now(), record.updatedAt + 1) : Date.now()
       return serialize(record, updatedAt)
     },
     // Windows 下轮询读取可能短暂占用目标文件，非任务记录只重试一次替换。
@@ -186,6 +195,45 @@ export async function updateTask(id: string, update: (task: Task) => void | bool
     if (update(task) !== false) await writeLockedRecord("tasks", path, task)
     return task
   })
+}
+
+export function lastSupervisorIndex(task: Task): number {
+  return task.turns.findLastIndex((turn) => turn.role === "supervisor")
+}
+
+/** 只保留本轮有效登记。旧 waitingSince 不标识调用，不能用于抑制唤醒。 */
+function activeWaits(task: Task): TaskWait[] {
+  const turn = lastSupervisorIndex(task)
+  const now = Date.now()
+  return (task.waits ?? []).filter(
+    (wait) => wait.turn === turn && wait.expiresAt > now && wait.expiresAt <= now + 3600000,
+  )
+}
+
+export function registerWait(task: Task, id: string, expiresAt: number): void {
+  task.waits = [
+    ...activeWaits(task),
+    { id, turn: lastSupervisorIndex(task), nextEvent: (task.event ?? 0) + 1, expiresAt },
+  ]
+}
+
+export function removeWait(task: Task, id: string): boolean {
+  const remaining = activeWaits(task).filter((wait) => wait.id !== id)
+  if (remaining.length === (task.waits?.length ?? 0)) return false
+  task.waits = remaining.length ? remaining : undefined
+  return true
+}
+
+/** 每个等待最多接收一个事件；前一个事件尚未取走时，后续事件仍需尝试唤醒。 */
+function hasReceiver(task: Task): boolean {
+  return activeWaits(task).some((wait) => wait.nextEvent === task.event)
+}
+
+export function appendReply(task: Task, text: string): boolean {
+  task.event = (task.event ?? 0) + 1
+  task.turns.push({ role: "host", text, at: Date.now(), event: task.event })
+  task.status = "replied"
+  return hasReceiver(task)
 }
 
 export function newWorker(directory: string, title: string): Worker {
@@ -285,6 +333,27 @@ export async function createQuestion(question: Question): Promise<Question> {
     if (await loadQuestion(question.id)) throw new SafeError(`询问已存在：${question.id}`)
     await writeLockedRecord("questions", path, question)
     return question
+  })
+}
+
+/** 锁顺序固定为任务、询问。先保留序号，写询问失败最多留下空号，后续事件不会重用。 */
+export async function createTaskQuestion(found: Task, text: string): Promise<{ question: Question; waiting: boolean }> {
+  return withRecordLock("tasks", found.id, async (path) => {
+    const task = await loadTask(found.id)
+    if (
+      !task ||
+      !task.supervisorSession ||
+      task.supervisorSession !== found.supervisorSession ||
+      lastSupervisorIndex(task) !== lastSupervisorIndex(found)
+    )
+      throw new SafeError("任务或门户会话已变化，请核对后再提问")
+    const question = newQuestion(task.id, task.supervisorSession, text)
+    question.turn = lastSupervisorIndex(task)
+    task.event = (task.event ?? 0) + 1
+    question.event = task.event
+    await writeLockedRecord("tasks", path, task)
+    await createQuestion(question)
+    return { question, waiting: hasReceiver(task) }
   })
 }
 

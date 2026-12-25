@@ -1,18 +1,23 @@
 /** 宿主任务：转达、等待、查询和首答处理，按任务绑定原生会话。 */
 
+import { randomUUID } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
 import { clampWait, composePrompt } from "../infra/validation.js"
 import { redact, rejectCredentials, SafeError, safeMessage } from "../infra/safety.js"
 import type { AnswerResult, DelegateInput, DelegateResult, HostTasks, QuestionDTO, TaskDTO, TaskView } from "./api.js"
 import type { HostConfig } from "./config.js"
+import { readEvent } from "./events.js"
 import type { NotifyHost } from "./notify.js"
 import { HostSession, latestReply } from "./session.js"
 import {
+  appendReply,
   createTask,
-  listQuestions,
+  lastSupervisorIndex,
   listTasks,
   loadTask,
   newTask,
+  registerWait,
+  removeWait,
   updateQuestion,
   updateTask,
   type Question,
@@ -44,30 +49,40 @@ function summarize(text: string): string {
   return first.length > 40 ? first.slice(0, 40) + "…" : first || "未命名任务"
 }
 
-/** 这个任务自 since 起有没有 host 留下的、还没回答的询问。 */
-async function waitingQuestion(taskID: string, since: number): Promise<Question | undefined> {
-  const questions = await listQuestions()
-  return questions.find((q) => q.taskID === taskID && q.status === "waiting" && q.createdAt >= since)
+async function snapshot(task: Task, after?: string): Promise<DelegateResult> {
+  const { cursor, question, reply } = await readEvent(task, after)
+  return {
+    task: taskDTO(task),
+    cursor,
+    question: question && questionDTO(question),
+    reply: reply && redact(reply),
+    stillRunning: reply === undefined,
+  }
 }
 
 /** 只返回待保存的原生正文；已有询问或汇报时结束轮询，由等待方统一读取。 */
 async function waitForReply(
-  session: HostSession,
+  session: HostSession | undefined,
   task: Task,
   turn: number,
   since: number,
   deadline: number,
+  after?: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
-    const question = await waitingQuestion(task.id, since)
     const current = await loadTask(task.id)
     if (!current) throw new SafeError(`没有这个任务：${task.id}`)
     checkTurn(current, turn)
-    if (question || recordedReply(current, turn)) return
+    const event = await readEvent(current, after)
+    if (event.question || event.reply !== undefined) return
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
+    if (!session) {
+      await sleep(Math.min(200, remaining), undefined, { signal })
+      continue
+    }
     try {
       // 长轮询拿短一点，隔一会儿就看一眼 host 是不是半路来问问题了。
       await session.waitIdle(task.sessionID, Math.min(remaining, 1000), signal)
@@ -86,10 +101,6 @@ async function waitForReply(
     // wait 在会话空闲时会立刻返回；刚发完消息时 Agent 可能还没开始跑，稍等一下再问。
     await sleep(Math.min(500, Math.max(0, deadline - Date.now())), undefined, { signal })
   }
-}
-
-function lastSupervisorIndex(task: Task): number {
-  return task.turns.findLastIndex((turn) => turn.role === "supervisor")
 }
 
 function checkTurn(task: Task, turn: number): void {
@@ -121,7 +132,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
       if (input.supervisorSession !== undefined) current.supervisorSession = input.supervisorSession
       current.turns.push({ role: "supervisor", text: message, at: Date.now() })
       current.status = "running"
-      current.waitingSince = undefined
+      current.waits = undefined
     }
     if (input.task) {
       task = await updateTask(input.task, recordDelegate)
@@ -149,7 +160,12 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
   }
 
   /** 继续等某个任务里 host 的回话；中途 host 提问也先带问题回去。 */
-  async function waitTask(taskID: string, waitSeconds?: number, signal?: AbortSignal): Promise<DelegateResult> {
+  async function waitTask(
+    taskID: string,
+    waitSeconds?: number,
+    signal?: AbortSignal,
+    after?: string,
+  ): Promise<DelegateResult> {
     const started = Date.now()
     signal?.throwIfAborted()
     let task = await loadTask(taskID)
@@ -157,48 +173,41 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     const turn = lastSupervisorIndex(task)
     const since = task.turns[turn]?.at ?? task.createdAt
 
-    const pending = await waitingQuestion(task.id, since)
+    const initial = await snapshot(task, after)
     signal?.throwIfAborted()
-    if (pending) return { task: taskDTO(task), question: questionDTO(pending), stillRunning: true }
-    const recorded = recordedReply(task, turn)
-    if (recorded) return { task: taskDTO(task), reply: redact(recorded.text), stillRunning: false }
+    if (initial.question || initial.reply !== undefined) return initial
 
     const host = await loadHost()
     const deadline = started + Math.floor(clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000)
-    if (Date.now() >= deadline) return { task: taskDTO(task), stillRunning: true }
-    const session = await HostSession.connect(host)
+    if (Date.now() >= deadline) return initial
+    // 本轮已有回话时只跟踪后续落盘事件，不能重复收录同一份原生正文。
+    const session = recordedReply(task, turn) ? undefined : await HostSession.connect(host)
+    const id = randomUUID()
+    const event = task.event
     task = await updateTask(task.id, (current) => {
       signal?.throwIfAborted()
       checkTurn(current, turn)
-      current.waitingSince = Math.max(Date.now(), current.updatedAt + 1)
+      if (current.event !== event || Date.now() >= deadline) return false
+      registerWait(current, id, deadline)
     })
-    const waitingSince = task.waitingSince
+    if (!task.waits?.some((wait) => wait.id === id)) return snapshot(task, after)
     let nativeReply: string | undefined
     try {
-      nativeReply = await waitForReply(session, task, turn, since, deadline, signal)
+      nativeReply = await waitForReply(session, task, turn, since, deadline, after, signal)
       signal?.throwIfAborted()
     } finally {
       // 同一次更新核对本轮回话并撤销自己的等待登记，避免收尾期间漏掉已落盘的汇报。
       task = await updateTask(task.id, (current) => {
         if (lastSupervisorIndex(current) !== turn) return false
-        const ownWait = current.waitingSince === waitingSince
-        if (ownWait) current.waitingSince = undefined
-        if (signal?.aborted || nativeReply === undefined || recordedReply(current, turn)) return ownWait
-        current.turns.push({ role: "host", text: nativeReply, at: Date.now() })
-        current.status = "replied"
+        const ownWait = removeWait(current, id)
+        if (signal?.aborted || nativeReply === undefined || current.event !== event || recordedReply(current, turn))
+          return ownWait
+        appendReply(current, nativeReply)
       })
     }
     signal?.throwIfAborted()
     checkTurn(task, turn)
-    // 长轮询或读消息期间也可能新建询问，撤销登记后再检查，避免先前进度遮住它。
-    const question = await waitingQuestion(task.id, since)
-    const reply = question ? undefined : recordedReply(task, turn)?.text
-    return {
-      task: taskDTO(task),
-      reply: reply && redact(reply),
-      question: question ? questionDTO(question) : undefined,
-      stillRunning: reply === undefined,
-    }
+    return snapshot(task, after)
   }
 
   /** 读一个任务（以及它最后两句话），给 okashi_status 用。 */
