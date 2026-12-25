@@ -187,27 +187,61 @@ test("wait 提前返回空闲时继续等本轮；超时只中止自有执行，
   )
 })
 
-test("取消只删自有排队输入，不中止已交接执行；清理超时阻止后续重投", async (t) => {
+test("撤回后核对本轮输入，自有执行可中止，交接和清理未确认时不重投", async (t) => {
   let mode = "排队"
   const fake = await service(t, {
     replyDelayMs: 10_000,
-    onRequest({ url, body, session, send }) {
+    onRequest({ method, url, body, session, send }) {
       if (mode === "清理超时" && url.pathname.endsWith("/interrupt")) return true
-      if (mode !== "排队" || !url.pathname.endsWith("/prompt")) return false
-      const item = { id: body.id, sessionID: session.id, type: "user", payload: { text: body.text } }
-      session.inbox.push(item)
-      send(200, { data: item })
-      return true
+      if (mode === "正常" || mode === "清理超时") return false
+      if (url.pathname.endsWith("/prompt")) {
+        const item = {
+          id: body.id,
+          sessionID: session.id,
+          type: "user",
+          payload: { text: body.text, metadata: body.metadata },
+        }
+        session.inbox.push(item)
+        send(200, { data: item })
+        return true
+      }
+      if (method !== "DELETE" || !url.pathname.includes("/inbox/")) return false
+      if (mode === "仍在排队") {
+        send(204)
+        return true
+      }
+      if (mode === "排队") return false
+      // 在 DELETE 到达时消费本轮输入，固定原生投递与撤回的交接窗口。
+      const [item] = session.inbox.splice(0, 1)
+      assert.equal(url.pathname.endsWith(`/${item.id}`), true)
+      session.lastPrompt = item.payload.text
+      session.prompts.push(item.payload.text)
+      session.done = false
+      session.time.busy = 1
+      session.messages.push({
+        id: item.id,
+        type: "user",
+        text: item.payload.text,
+        metadata: item.payload.metadata,
+        time: { created: Date.now() },
+      })
+      if (mode === "已结束" || mode === "交接") fake.finish(session)
+      if (mode === "交接") {
+        session.messages.push({ id: "msg_takeover", type: "user", text: "用户的新任务", time: { created: Date.now() } })
+        session.done = false
+        session.time.busy = session.time.idle + 1
+      }
+      // 输入已离开 inbox，默认 DELETE 仍返回 204。
+      return false
     },
   })
-  async function abort(extra = {}, accepted = () => {}) {
+  async function abort(extra = {}) {
     const controller = new AbortController()
-    let sessionID
+    let sessionID = extra.sessionID
     await assert.rejects(
       run({ ...extra, signal: controller.signal }, (event) => {
         sessionID ??= event.sessionID
         if (event.type === "input.accepted") {
-          accepted(sessionID)
           controller.abort()
         }
       }),
@@ -215,20 +249,66 @@ test("取消只删自有排队输入，不中止已交接执行；清理超时�
     )
     return sessionID
   }
+  async function resume(sessionID) {
+    mode = "正常"
+    assert.equal(
+      await run({ sessionID }, (event) => {
+        if (event.type === "input.accepted") fake.finish(fake.sessions.get(sessionID))
+      }),
+      "收到：本轮任务",
+    )
+  }
+  async function blocked(sessionID) {
+    const count = prompts(fake).length
+    await abort({ sessionID })
+    assert.equal(prompts(fake).length, count)
+  }
+
   const queued = await abort()
   assert.equal(fake.sessions.get(queued).inbox.length, 0)
-  mode = "交接"
-  await abort({ sessionID: queued }, (id) => {
-    const session = fake.sessions.get(id)
-    fake.finish(session)
-    session.messages.push({ id: "msg_takeover", type: "user", text: "用户的新任务", time: { created: Date.now() } })
-    session.done = false
-  })
   assert.equal(interrupts(fake).length, 0)
+  await resume(queued)
+
+  mode = "执行"
+  const executing = await abort()
+  assert.deepEqual(
+    interrupts(fake).map((request) => request.path),
+    [`/api/session/${executing}/interrupt`],
+  )
+  assert.equal(fake.sessions.get(executing).outcome, "interrupted")
+  await resume(executing)
+
+  // 有既往历史的会话也能确认本轮撤回。
+  mode = "排队"
+  await abort({ sessionID: queued })
+  await resume(queued)
+
+  mode = "已结束"
+  const ended = await abort()
+  assert.equal(fake.sessions.get(ended).outcome, "succeeded")
+  assert.equal(interrupts(fake).length, 1)
+  await resume(ended)
+
+  mode = "仍在排队"
+  const pending = await abort()
+  assert.equal(fake.sessions.get(pending).inbox.length, 1)
+  fake.sessions.get(pending).inbox = []
+  await blocked(pending)
+
+  mode = "交接"
+  const takeover = await abort()
+  const session = fake.sessions.get(takeover)
+  assert.equal(session.done, false)
+  assert.equal(session.messages.at(-1).id, "msg_takeover")
+  assert.equal(interrupts(fake).length, 1)
+  // 恢复可续派的自有终态，核对未确认清理仍阻止本进程重投。
+  session.messages.pop()
+  session.done = true
+  session.time.busy = 1
+  await blocked(takeover)
+
   mode = "清理超时"
   const unconfirmed = await abort()
   fake.finish(fake.sessions.get(unconfirmed))
-  const count = prompts(fake).length
-  await assert.rejects(run({ sessionID: unconfirmed }), WorkerProviderError)
-  assert.equal(prompts(fake).length, count)
+  await blocked(unconfirmed)
 })
