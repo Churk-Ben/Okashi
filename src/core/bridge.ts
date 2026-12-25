@@ -2,7 +2,16 @@
 
 import { clampWait, composePrompt, loadConfig } from "./config.js"
 import { OpenCode, latestReply } from "./opencode.js"
-import { listQuestions, listTasks, loadTask, newTask, saveTask, type Question, type Task } from "./store.js"
+import {
+  createTask,
+  listQuestions,
+  listTasks,
+  loadTask,
+  newTask,
+  updateTask,
+  type Question,
+  type Task,
+} from "./store.js"
 
 export interface DelegateInput {
   /** 要转给 host 的话：现象、目标、限制、授权范围。 */
@@ -46,16 +55,19 @@ async function waitingQuestion(taskID: string, since: number): Promise<Question 
 async function waitForReply(
   oc: OpenCode,
   task: Task,
+  turn: number,
   since: number,
   timeoutMs: number,
-): Promise<{ reply?: string; question?: Question; recorded?: boolean }> {
+): Promise<{ reply?: string; question?: Question }> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const question = await waitingQuestion(task.id, since)
-    if (question) return { question }
     const current = await loadTask(task.id)
-    const recorded = current?.turns.find((turn) => turn.role === "host" && turn.at >= since)
-    if (recorded) return { reply: recorded.text, recorded: true }
+    if (!current) throw new Error(`没有这个任务：${task.id}`)
+    checkTurn(current, turn)
+    if (question) return { question }
+    const recorded = recordedReply(current, turn)
+    if (recorded) return { reply: recorded.text }
     const remaining = deadline - Date.now()
     try {
       // 长轮询拿短一点，隔一会儿就看一眼 host 是不是半路来问问题了。
@@ -72,17 +84,16 @@ async function waitForReply(
   return { question: await waitingQuestion(task.id, since) }
 }
 
-async function recordReply(task: Task, reply: string): Promise<void> {
-  task.turns.push({ role: "host", text: reply, at: Date.now() })
-  task.status = "replied"
-  await saveTask(task)
+function lastSupervisorIndex(task: Task): number {
+  return task.turns.findLastIndex((turn) => turn.role === "supervisor")
 }
 
-function lastSupervisorAt(task: Task): number | undefined {
-  for (let i = task.turns.length - 1; i >= 0; i--) {
-    if (task.turns[i].role === "supervisor") return task.turns[i].at
-  }
-  return undefined
+function checkTurn(task: Task, turn: number): void {
+  if (lastSupervisorIndex(task) !== turn) throw new Error("任务已续接，请用 okashi_status 核对当前轮次")
+}
+
+function recordedReply(task: Task, turn: number) {
+  return task.turns.slice(turn + 1).find((item) => item.role === "host")
 }
 
 export async function delegate(input: DelegateInput): Promise<DelegateResult> {
@@ -90,34 +101,34 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
   if (!message) throw new Error("message 不能是空的")
 
   const oc = await OpenCode.connect()
-  let task: Task | undefined
+  let task: Task
   let firstPrompt = message
+  const recordDelegate = (current: Task) => {
+    if (input.supervisorSession !== undefined) current.supervisorSession = input.supervisorSession
+    current.turns.push({ role: "supervisor", text: message, at: Date.now() })
+    current.status = "running"
+    current.waitingSince = undefined
+  }
   if (input.task) {
-    task = await loadTask(input.task)
-    if (!task) throw new Error(`没有这个任务：${input.task}`)
+    task = await updateTask(input.task, recordDelegate)
   } else {
     if (!input.directory) throw new Error("新任务需要 directory：host（宿主智能体）在哪个项目目录里干活")
     const sessionID = await oc.createSession(input.directory, input.title)
     task = newTask(input.directory, sessionID, input.title || summarize(message))
-    await saveTask(task)
     // 初始提示词只在新会话的第一句话前面带一次，不记进任务轮次。
     firstPrompt = composePrompt((await loadConfig()).host_agent.initial_prompt, message)
-  }
-  if (input.supervisorSession !== undefined && task.supervisorSession !== input.supervisorSession) {
-    task.supervisorSession = input.supervisorSession
-    await saveTask(task)
+    recordDelegate(task)
+    await createTask(task)
   }
 
-  task.turns.push({ role: "supervisor", text: message, at: Date.now() })
-  task.status = "running"
-  task.waitingSince = undefined
-  await saveTask(task)
-
+  const turn = lastSupervisorIndex(task)
   try {
     await oc.prompt(task.sessionID, firstPrompt)
   } catch (error) {
-    task.status = "failed"
-    await saveTask(task)
+    await updateTask(task.id, (current) => {
+      if (lastSupervisorIndex(current) !== turn || current.status !== "running") return false
+      current.status = "failed"
+    })
     throw error
   }
   return { task, stillRunning: true }
@@ -127,36 +138,42 @@ export async function delegate(input: DelegateInput): Promise<DelegateResult> {
 export async function waitTask(taskID: string, waitSeconds?: number): Promise<DelegateResult> {
   let task = await loadTask(taskID)
   if (!task) throw new Error(`没有这个任务：${taskID}`)
-  const since = lastSupervisorAt(task) ?? task.createdAt
+  const turn = lastSupervisorIndex(task)
+  const since = task.turns[turn]?.at ?? task.createdAt
 
-  const recorded = task.turns.find((turn) => turn.role === "host" && turn.at >= since)
+  const recorded = recordedReply(task, turn)
   if (recorded) return { task, reply: recorded.text, stillRunning: false }
 
   const oc = await OpenCode.connect()
   const host = (await loadConfig()).host_agent
-  task.waitingSince = Date.now()
-  await saveTask(task)
+  task = await updateTask(task.id, (current) => {
+    checkTurn(current, turn)
+    current.waitingSince = Math.max(Date.now(), current.updatedAt + 1)
+  })
+  const waitingSince = task.waitingSince
+  let result: { reply?: string; question?: Question } = {}
   try {
-    const { reply, question, recorded } = await waitForReply(
+    result = await waitForReply(
       oc,
       task,
+      turn,
       since,
       clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000,
     )
-    if (question) return { task, question, stillRunning: true }
-    if (reply !== undefined) {
-      if (recorded) {
-        task = (await loadTask(task.id)) ?? task
-      } else {
-        await recordReply(task, reply)
-      }
-      return { task, reply, stillRunning: false }
-    }
-    return { task, stillRunning: true }
   } finally {
-    task.waitingSince = undefined
-    await saveTask(task)
+    // 同一次更新核对本轮回话并撤销自己的等待登记，避免收尾期间漏掉已落盘的汇报。
+    task = await updateTask(task.id, (current) => {
+      if (lastSupervisorIndex(current) !== turn) return false
+      const ownWait = current.waitingSince === waitingSince
+      if (ownWait) current.waitingSince = undefined
+      if (result.reply === undefined || recordedReply(current, turn)) return ownWait
+      current.turns.push({ role: "host", text: result.reply, at: Date.now() })
+      current.status = "replied"
+    })
   }
+  checkTurn(task, turn)
+  const reply = result.question ? undefined : recordedReply(task, turn)?.text
+  return { task, reply, question: result.question, stillRunning: reply === undefined }
 }
 
 export interface TaskView {

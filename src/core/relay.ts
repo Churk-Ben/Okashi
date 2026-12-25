@@ -2,7 +2,7 @@
 
 import { sendMiyuMessage } from "./miyu.js"
 import { OpenCode } from "./opencode.js"
-import { listTasks, loadTask, saveTask, type Question, type Task } from "./store.js"
+import { listTasks, loadTask, updateTask, type Question, type Task } from "./store.js"
 
 export interface ReportInput {
   /** 给门户的汇报：完成了什么、改动或证据、遗留风险和需要决定的事。 */
@@ -68,13 +68,14 @@ export function formatAnswerTrigger(task: Task, question: Question, answer: stri
 export async function reportToSupervisor(input: ReportInput): Promise<ReportResult> {
   const message = input.message.trim()
   if (!message) throw new Error("message 不能是空的")
-  const task = await findTask(input)
-  if (!task) {
+  const found = await findTask(input)
+  if (!found) {
     throw new Error("找不到对应的 Okashi 任务：确认这是门户通过 okashi_delegate 转来的活，或者直接给 task")
   }
-  task.turns.push({ role: "host", text: message, at: Date.now() })
-  task.status = "replied"
-  await saveTask(task)
+  const task = await updateTask(found.id, (current) => {
+    current.turns.push({ role: "host", text: message, at: Date.now() })
+    current.status = "replied"
+  })
   if (task.waitingSince !== undefined) return { task, delivered: true }
   try {
     await triggerSupervisor(task, formatReportTrigger(task, message))
