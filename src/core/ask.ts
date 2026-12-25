@@ -1,8 +1,9 @@
 /** host 问 supervisor 小决策：问题落盘并往门户会话投 trigger；门户答完写回询问记录，并唤醒正在等或空闲的 host。 */
 
-import { clampWait, loadConfig } from "./config.js"
+import { loadConfig } from "../entrypoints/config.js"
+import { clampWait } from "../infra/validation.js"
 import { findTask, formatAnswerTrigger, formatQuestionTrigger, triggerHost, triggerSupervisor } from "./relay.js"
-import { createQuestion, loadQuestion, loadTask, newQuestion, updateQuestion, type Question } from "./store.js"
+import { createQuestion, loadQuestion, loadTask, newQuestion, updateQuestion, type Question } from "../host/store.js"
 
 export interface AskInput {
   /** 要问 supervisor 的具体问题，带上判断需要的最小上下文。 */

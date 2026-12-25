@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startFakeMiyu } from "./helpers/fake-miyu.js"
 import { startFakeOpenCode } from "./helpers/fake-opencode.js"
-import { createQuestion, createTask, newQuestion, newTask, updateTask } from "../dist/core/store.js"
+import { createQuestion, createTask, newQuestion, newTask, updateTask } from "../dist/host/store.js"
 
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/

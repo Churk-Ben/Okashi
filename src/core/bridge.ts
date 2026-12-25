@@ -1,6 +1,7 @@
 /** 转达与收话：supervisor 的话送进绑定的 OpenCode 会话，host 的回话写回任务记录；等的时候把 host 的提问带出来。 */
 
-import { clampWait, composePrompt, loadConfig } from "./config.js"
+import { loadConfig } from "../entrypoints/config.js"
+import { clampWait, composePrompt } from "../infra/validation.js"
 import { OpenCode, latestReply } from "./opencode.js"
 import {
   createTask,
@@ -11,7 +12,7 @@ import {
   updateTask,
   type Question,
   type Task,
-} from "./store.js"
+} from "../host/store.js"
 
 export interface DelegateInput {
   /** 要转给 host 的话：现象、目标、限制、授权范围。 */

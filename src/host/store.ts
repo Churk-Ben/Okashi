@@ -1,14 +1,13 @@
-/** 本地记录：任务（supervisor ↔ host）和力工（host ↔ worker），各存一类 JSON 文件。 */
+/** 宿主的任务、询问与派活记录：维护轮次、路径和持久化策略。 */
 
 import { randomBytes } from "node:crypto"
-import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises"
-import { homedir } from "node:os"
 import { join } from "node:path"
-import { setTimeout as sleep } from "node:timers/promises"
+import { home } from "../infra/paths.js"
+import { readRecord, readRecords, withFileLock, writeRecord } from "../infra/records.js"
+import type { WorkerHarness, WorkerSettings, OpenCodeWorkerSettings } from "../worker/api.js"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
-export type WorkerHarness = "codex" | "opencode"
 
 export interface Turn {
   /** supervisor 是转给 host 的话，host 是 host 的回话，worker 是力工的回话。 */
@@ -32,20 +31,6 @@ export interface Task {
   createdAt: number
   updatedAt: number
   turns: Turn[]
-}
-
-/** 力工创建时快照下来的权限设置；之后续接沿用，不随配置改动意外变化。 */
-export interface WorkerSettings {
-  model: string
-  sandboxMode: "read-only" | "workspace-write" | "danger-full-access"
-  approvalPolicy: "untrusted" | "on-failure" | "on-request" | "never"
-  skipGitRepoCheck: boolean
-}
-
-/** OpenCode 力工创建时的设置快照，空值表示沿用原生默认。 */
-export interface OpenCodeWorkerSettings {
-  agent: string
-  model: string
 }
 
 /** 力工绑定独立的原生会话，归本轮派活的 host 管。 */
@@ -90,15 +75,10 @@ export interface Question {
   turns: Turn[]
 }
 
-export interface Stamped {
+interface Stamped {
   id: string
   createdAt: number
   updatedAt: number
-}
-
-/** 任务数据目录，默认 ~/.okashi，可用 OKASHI_HOME 改。 */
-export function home(): string {
-  return process.env.OKASHI_HOME || join(homedir(), ".okashi")
 }
 
 const COLLECTIONS = {
@@ -120,12 +100,7 @@ function newID(collection: Collection): string {
 }
 
 async function loadRecord<T>(collection: Collection, id: string): Promise<T | undefined> {
-  try {
-    return JSON.parse(await readFile(recordPath(collection, id), "utf8")) as T
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
-    throw error
-  }
+  return readRecord<T>(recordPath(collection, id))
 }
 
 function serialize(record: Stamped, updatedAt = Date.now()): string {
@@ -133,37 +108,9 @@ function serialize(record: Stamped, updatedAt = Date.now()): string {
   return JSON.stringify(record, null, 2) + "\n"
 }
 
-async function replaceRecord(collection: Collection, tmp: string, path: string): Promise<void> {
-  try {
-    await rename(tmp, path)
-  } catch (error) {
-    // Windows 下轮询读取可能短暂占用目标文件，只重试一次替换。
-    if (collection === "tasks" || process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM")
-      throw error
-    await sleep(10)
-    await rename(tmp, path)
-  }
-}
-
-async function listRecords<T>(collection: Collection): Promise<T[]> {
-  const dir = join(home(), collection)
-  let names: string[]
-  try {
-    names = await readdir(dir)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
-    throw error
-  }
-  const records: T[] = []
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue
-    try {
-      records.push(JSON.parse(await readFile(join(dir, name), "utf8")) as T)
-    } catch {
-      // 坏掉的记录跳过，不让一个文件拖垮整个列表。
-    }
-  }
-  return records.sort((a, b) => (b as Stamped).updatedAt - (a as Stamped).updatedAt)
+async function listRecords<T extends Stamped>(collection: Collection): Promise<T[]> {
+  const records = await readRecords<T>(join(home(), collection))
+  return records.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 function now(): number {
@@ -181,33 +128,21 @@ export const listTasks = () => listRecords<Task>("tasks")
 /** 锁只覆盖本地读改写；任务和询问最多争用约一秒，力工沿用即时拒绝，不抢占已有锁。 */
 async function withRecordLock<T>(collection: Collection, id: string, update: (path: string) => Promise<T>): Promise<T> {
   const path = recordPath(collection, id)
-  await mkdir(join(home(), collection), { recursive: true })
   const lockPath = path + (collection === "workers" ? ".dispatch" : ".lock")
-  for (let attempt = 0; ; attempt++) {
-    let lock
-    try {
-      lock = await open(lockPath, "wx")
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (collection === "workers")
-        throw new Error(`力工 ${id} 的记录正在派活或写回，请用 worker_status 核对；残留锁须核实原进程后处理`)
-      if (attempt >= 50)
-        throw new Error(
-          `${collection === "tasks" ? "任务" : "询问"} ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`,
-        )
-      await sleep(20)
-      continue
-    }
-    try {
-      return await update(path)
-    } finally {
-      try {
-        await lock.close()
-      } finally {
-        await unlink(lockPath)
-      }
-    }
-  }
+  return withFileLock(
+    lockPath,
+    {
+      retries: collection === "workers" ? 0 : 50,
+      retryDelayMs: 20,
+      busyError: () =>
+        new Error(
+          collection === "workers"
+            ? `力工 ${id} 的记录正在派活或写回，请用 worker_status 核对；残留锁须核实原进程后处理`
+            : `${collection === "tasks" ? "任务" : "询问"} ${id} 的记录正在更新，请稍后重试；残留锁须核对原进程后处理`,
+        ),
+    },
+    () => update(path),
+  )
 }
 
 async function writeLockedRecord(
@@ -217,21 +152,20 @@ async function writeLockedRecord(
 ): Promise<void> {
   // 力工固定临时路径在短锁内排他创建，已有文件或目录一律保留，避免覆盖旧进程的残留。
   const tmp = collection === "workers" ? `${path}.tmp` : `${path}.${randomBytes(8).toString("hex")}.tmp`
-  const file = await open(tmp, "wx")
-  try {
-    try {
+  await writeRecord(path, {
+    temporaryPath: tmp,
+    serialize: () => {
       // 任务时间递增，让 waitingSince 在同一毫秒内也能区分各次等待。
       const updatedAt =
         "sessionID" in record ? Math.max(Date.now(), record.updatedAt + 1, record.waitingSince ?? 0) : Date.now()
-      await file.writeFile(serialize(record, updatedAt), "utf8")
-    } finally {
-      await file.close()
-    }
-    await replaceRecord(collection, tmp, path)
-  } catch (error) {
-    await unlink(tmp)
-    throw error
-  }
+      return serialize(record, updatedAt)
+    },
+    // Windows 下轮询读取可能短暂占用目标文件，非任务记录只重试一次替换。
+    renameRetryDelay: (error) =>
+      collection !== "tasks" && process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM"
+        ? 10
+        : undefined,
+  })
 }
 
 /** 仅创建新任务，已有记录不能被初始快照覆盖。 */
