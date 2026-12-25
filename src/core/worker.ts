@@ -2,7 +2,9 @@
 
 import { codexWorkerProvider } from "../providers/codex.js"
 import { opencodeWorkerProvider } from "../providers/opencode.js"
-import { clampWait, composePrompt, isModelRef, loadConfig, type Config } from "./config.js"
+import { loadConfig } from "../entrypoints/config.js"
+import { isModelRef } from "../host/config.js"
+import { clampWait, composePrompt } from "../infra/validation.js"
 import { triggerHost } from "./relay.js"
 import {
   claimWorkerTurn,
@@ -13,9 +15,8 @@ import {
   saveWorkerTurn,
   workerResumeBlocker,
   type Worker,
-  type WorkerHarness,
-} from "./store.js"
-import { WorkerProviderError, type WorkerEventHandler } from "./worker-provider.js"
+} from "../host/store.js"
+import { WorkerProviderError, type WorkerConfig, type WorkerEventHandler, type WorkerHarness } from "../worker/api.js"
 
 export interface DispatchInput {
   /** 派给 worker 的活：调查、实现、验证或审查，写清楚范围和限制。 */
@@ -96,11 +97,11 @@ function redactReply(text: string): string {
     )
 }
 
-async function execute(turn: RunningTurn, prompt: string, config: Config) {
+async function execute(turn: RunningTurn, prompt: string, config: WorkerConfig) {
   const worker = turn.worker
   const harness = requireHarness(worker.harness === undefined ? "codex" : worker.harness)
   const name = harness === "opencode" ? "OpenCode" : "Codex"
-  const timeoutSeconds = config.worker_agent.turn_timeout_seconds
+  const timeoutSeconds = config.turn_timeout_seconds
   const controller = new AbortController()
   let timer: NodeJS.Timeout | undefined
   let run: Promise<string> | undefined
@@ -224,8 +225,7 @@ async function requireWorker(id: string): Promise<Worker> {
 export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   const prompt = input.prompt.trim()
   if (!prompt) throw new Error("prompt 不能是空的")
-  const config = await loadConfig()
-  const workerConfig = config.worker_agent
+  const workerConfig = (await loadConfig()).worker_agent
   let worker: Worker
   let harness: WorkerHarness
   if (input.worker) {
@@ -243,8 +243,8 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     const model = input.model === undefined ? undefined : requireModel(input.model, harness)
     worker.settings =
       harness === "opencode"
-        ? opencodeWorkerProvider.snapshot(config, model)
-        : codexWorkerProvider.snapshot(config, model)
+        ? opencodeWorkerProvider.snapshot(workerConfig, model)
+        : codexWorkerProvider.snapshot(workerConfig, model)
   }
   if (harness === "opencode" && workerConfig.backend !== "opencode" && !workerConfig.opencode.enabled)
     throw new Error(
@@ -272,7 +272,7 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     number: worker.turns.filter((t) => t.role === "host").length,
   }
   running.set(worker.id, turn)
-  void execute(turn, firstPrompt, config).catch(() => {
+  void execute(turn, firstPrompt, workerConfig).catch(() => {
     console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
   })
   return result(structuredClone(worker))

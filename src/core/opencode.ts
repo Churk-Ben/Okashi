@@ -3,7 +3,8 @@
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { loadConfig, parseModelRef } from "./config.js"
+import { loadConfig } from "../entrypoints/config.js"
+import { parseModelRef } from "../host/config.js"
 
 export interface ServiceInfo {
   url: string

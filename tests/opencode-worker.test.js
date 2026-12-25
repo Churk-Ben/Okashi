@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { mkdir, writeFile } from "node:fs/promises"
 import { resolve, join } from "node:path"
 import { opencodeWorkerProvider as provider } from "../dist/providers/opencode.js"
-import { WorkerProviderError } from "../dist/core/worker-provider.js"
+import { WorkerProviderError } from "../dist/worker/api.js"
 import { OpenCode } from "../dist/core/opencode.js"
 import { startFakeOpenCode, PASSWORD } from "./helpers/fake-opencode.js"
 

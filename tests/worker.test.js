@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Codex } from "@openai/codex-sdk"
 import { OpenCode } from "../dist/core/opencode.js"
-import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/core/store.js"
+import { claimWorkerTurn, createWorker, loadWorker, saveWorkerTurn } from "../dist/host/store.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } from "../dist/core/worker.js"
 
 const modelErrorEvent = {

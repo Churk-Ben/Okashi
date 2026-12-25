@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto"
 import { resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { isModelRef, parseModelRef } from "../core/config.js"
+import { isModelRef, parseModelRef } from "../host/config.js"
 import {
   OpenCode,
   OpenCodeRequestError,
@@ -13,13 +13,13 @@ import {
   type OpenCodeSession,
   type OpenCodeInbox,
 } from "../core/opencode.js"
-import type { OpenCodeWorkerSettings } from "../core/store.js"
 import {
+  type OpenCodeWorkerSettings,
   WorkerProviderError,
   type WorkerProvider,
   type WorkerRunInput,
   type WorkerEventHandler,
-} from "../core/worker-provider.js"
+} from "../worker/api.js"
 
 const errors = {
   options: "OpenCode 力工的 agent、模型或 variant 不可用，请检查原生选项后新建力工",
@@ -403,7 +403,7 @@ function reportError(error: unknown, signal: AbortSignal, submitted: boolean, cl
 
 export const opencodeWorkerProvider: WorkerProvider<OpenCodeWorkerSettings> = {
   snapshot(config, model) {
-    const options = config.worker_agent.opencode
+    const options = config.opencode
     return { agent: options.agent, model: model ?? options.model }
   },
 

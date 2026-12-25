@@ -2,7 +2,7 @@
 
 import { scheduleMiyuMessage, sendMiyuMessage } from "./miyu.js"
 import { OpenCode } from "./opencode.js"
-import { listTasks, loadTask, updateTask, type Question, type Task } from "./store.js"
+import { listTasks, loadTask, updateTask, type Question, type Task } from "../host/store.js"
 
 export interface ReportInput {
   /** 给门户的汇报：完成了什么、改动或证据、遗留风险和需要决定的事。 */

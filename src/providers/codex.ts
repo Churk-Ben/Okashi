@@ -1,8 +1,7 @@
 /** Codex 适配：配置快照、SDK 线程选项和单轮事件流。 */
 
 import type { ThreadOptions } from "@openai/codex-sdk"
-import type { WorkerSettings } from "../core/store.js"
-import { WorkerProviderError, type WorkerProvider } from "../core/worker-provider.js"
+import { WorkerProviderError, type WorkerProvider, type WorkerSettings } from "../worker/api.js"
 
 // SDK 缺失不妨碍加载其他 Harness；派到 Codex 时再报告安全提示。
 const sdk = await import("@openai/codex-sdk").catch(() => undefined)
@@ -49,7 +48,7 @@ function safeFailure(error: unknown): WorkerProviderError | undefined {
 
 export const codexWorkerProvider: WorkerProvider<WorkerSettings> = {
   snapshot(config, model) {
-    const codex = config.worker_agent.codex
+    const codex = config.codex
     return {
       model: model ?? codex.model,
       sandboxMode: codex.sandbox_mode,
