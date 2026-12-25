@@ -25,6 +25,8 @@ export interface TaskDTO {
   submission: "pending" | "accepted" | "unknown" | "rejected" | "legacy"
   /** 展示回话的来源；缺省时不能推断为明确汇报或原生回话。 */
   replySource?: "report" | "native"
+  /** 按指定输入核对的本轮原生执行判定；缺省未核对，与提交回执独立。 */
+  execution?: "succeeded" | "failed" | "interrupted" | "unconfirmed"
   updatedAt: number
 }
 

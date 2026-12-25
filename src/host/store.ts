@@ -21,6 +21,7 @@ export interface Turn {
   /** 只在转达轮次记录发往 OpenCode 的输入 ID 及其提交回执。 */
   inputID?: string
   submission?: Submission
+  execution?: "succeeded" | "failed" | "interrupted" | "unconfirmed"
   replySource?: "report" | "native"
 }
 

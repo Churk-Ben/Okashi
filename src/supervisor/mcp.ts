@@ -32,11 +32,34 @@ function submissionText(task: TaskDTO): string {
     rejected: "本轮提交被明确拒绝",
     legacy: "无指定输入 ID，仅可只读查询",
   }
-  const receipt = `提交状态：${task.submission}（${labels[task.submission]}）；执行未确认。`
+  const receipt = `提交状态：${task.submission}（${labels[task.submission]}）。`
   if (task.submission === "pending" || task.submission === "unknown")
     return `${receipt}任务 ${task.id} 请先核对原任务、原生会话与已有操作，勿重发。`
   if (task.submission === "legacy") return `${receipt}此旧任务不能续接。`
   return receipt
+}
+
+/** 仅呈现宿主核对的结果，不从提交回执、本地状态或汇报正文推断原生执行结果。 */
+function executionText(task: TaskDTO): string {
+  switch (task.execution) {
+    case "succeeded":
+      return "执行判定：succeeded（按指定输入 ID 核对，唯一归属的成功原生回话；不代表验收通过）。"
+    case "failed":
+      return "执行判定：failed（本轮原生执行失败，不提供失败残文；明确汇报单独展示）。"
+    case "interrupted":
+      return "执行判定：interrupted（本轮原生执行已中断，不提供中断残文；明确汇报单独展示）。"
+    case "unconfirmed":
+      return "执行判定：unconfirmed（无法可靠关联本轮执行或缺少终态，只以明确汇报为准）。"
+    default:
+      return "执行判定：未核对（提交回执与本地状态不能代替原生执行判定）。"
+  }
+}
+
+/** 明确汇报独立展示，原生正文必须满足宿主给出的成功判定。 */
+function omitNativeReply(task: TaskDTO): boolean {
+  if (task.replySource === "report") return false
+  if (task.replySource === "native") return task.execution !== "succeeded"
+  return task.execution === "failed" || task.execution === "interrupted" || task.execution === "unconfirmed"
 }
 
 function replySource(source: TaskDTO["replySource"]): string {
@@ -51,6 +74,7 @@ function render(result: DelegateResult, label: string): string {
     `任务 ${task.id}《${task.title}》，host 会话 ${task.sessionID}。`,
     `本地状态：${localStatus(task)}。`,
     submissionText(task),
+    executionText(task),
     `回话来源：${replySource(task.replySource)}。`,
   ].join("\n")
   if (task.submission === "legacy" && question) return `${head}\n旧询问 ${question.id}（只读）：\n${question.question}`
@@ -61,7 +85,10 @@ function render(result: DelegateResult, label: string): string {
       `请直接用 okashi_answer 回答它（question: "${question.id}", answer: "你的答复"）；答完可以再用 okashi_wait 等 ${label} 的结果。`
     )
   }
-  if (reply !== undefined) return `${head}\n${label} 的回话：\n${reply}`
+  if (reply !== undefined) {
+    if (omitNativeReply(task)) return `${head}\n原生或来源未确认的正文未交付，请以本轮明确汇报为准。`
+    return `${head}\n${label} 的回话：\n${reply}`
+  }
   if (task.submission === "legacy") return `${head}\n只能用 okashi_status 或 okashi_wait 查询已有记录。`
   if (task.submission === "rejected") return head
   if (result.cursor !== undefined)
@@ -81,8 +108,8 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
       title: "转给 host",
       description:
         "把用户的现象、目标、限制和授权范围转给 host（宿主智能体，运行在 OpenCode 里）。登记新轮并提交后返回任务 ID 与提交状态，不等执行结束。" +
-        "accepted 仅表示指定输入的入队回执已核对，执行仍未确认；本地 running 只表示未结。" +
-        "pending 或 unknown 须先核对原任务、原生会话及已有操作，勿重发；明确拒绝会报错，均不自动重投。" +
+        "accepted 仅表示指定输入的入队回执已核对，不代表执行成功；本地 running 只表示未结，执行判定单独展示，缺省未核对。" +
+        "pending 或 unknown 表示提交回执未确认；须先核对原任务、原生会话及已有操作，勿重发；明确拒绝会报错，均不自动重投。" +
         "legacy 表示旧记录无指定输入 ID，仅可只读查询，不能续接。" +
         "需要主动等待回话或提问时，用任务 ID 调 okashi_wait。" +
         "新任务要给 directory（host 在哪个项目目录干活）；接着同一个任务说就带上 task。" +
@@ -159,9 +186,11 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
       title: "等 host 的回话",
       description:
         "等某个 Okashi 任务里 host 的回话，最多 wait_seconds 秒（默认 60）。" +
-        "不传 after 时优先返回本轮未答询问，否则重读本轮首条汇报。" +
+        "不传 after 时优先返回本轮未答询问，其次重读本轮首条明确汇报。" +
         "传 after 时只取游标之后的同轮事件，跳过已答询问，拒绝旧轮游标。" +
         "返回的 after 独立行可用于下次等待；等待超时游标不推进，取消或超时只结束本次等待，不取消宿主执行。" +
+        "无明确汇报时才按指定输入 ID 核对本轮执行，只交付唯一归属且成功终止的原生正文。" +
+        "插入其他用户输入或缺少可靠终态时标记 unconfirmed，只信明确汇报；failed 或 interrupted 不提供残文。" +
         "提交回执与执行状态分开展示，明确汇报与原生回话分别标示；pending 或 unknown 先核对任务与会话，勿重发，legacy 仅查询已有记录。" +
         "并发等待彼此独立，消息仅由匹配本轮有效等待的调用取回，不主动重发。平时由 host 汇报和提问自动唤醒门户。",
       inputSchema: {
@@ -188,8 +217,9 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
     {
       title: "任务状态",
       description:
-        "看一个 Okashi 任务的本地状态、提交回执、绑定的 host 会话及最近转达和回话来源。" +
-        "running 只表示本地未结；accepted 仅确认入队，执行未确认。pending 或 unknown 请核对原任务与会话，勿重发；legacy 仅供只读查询。",
+        "看一个 Okashi 任务的本地状态、提交回执、执行判定、绑定的 host 会话及最近转达和回话来源。" +
+        "running 只表示本地未结；accepted 仅确认入队，执行判定缺省未核对。succeeded 表示唯一归属的成功原生回话，failed 或 interrupted 不提供残文，unconfirmed 只信明确汇报。" +
+        "pending 或 unknown 请核对原任务与会话，勿重发；legacy 仅供只读查询。",
       inputSchema: { task: z.string().describe("任务 ID") },
     },
     async ({ task }) => {
@@ -199,11 +229,12 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
           `任务 ${found.id}《${found.title}》`,
           `本地状态：${localStatus(found)}`,
           submissionText(found),
+          executionText(found),
           `目录：${found.directory}`,
           `host 会话：${found.sessionID}`,
           `最近转达：${lastSupervisor ?? "（还没有）"}`,
           `最近回话来源：${replySource(found.replySource)}`,
-          `最近回话：${lastReply ?? "（还没有）"}`,
+          `最近回话：${lastReply === undefined ? "（还没有）" : omitNativeReply(found) ? "（原生或来源未确认的正文未交付，只以明确汇报为准）" : lastReply}`,
         ]
         return text(lines.join("\n"))
       } catch (error) {
@@ -217,8 +248,8 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
     {
       title: "任务列表",
       description:
-        "列出最近的 Okashi 任务（ID、标题、本地状态、提交回执、回话来源、更新时间）。" +
-        "running 仅表示本地未结，执行未确认；pending 或 unknown 须先核对，勿重发；legacy 旧记录只读。",
+        "列出最近的 Okashi 任务（ID、标题、本地状态、提交回执、执行判定、回话来源、更新时间）。" +
+        "running 仅表示本地未结。pending 或 unknown 须先核对，勿重发；legacy 旧记录只读。",
       inputSchema: { limit: z.number().optional().describe("最多几条，默认 10") },
     },
     async ({ limit }) => {
@@ -229,7 +260,7 @@ export function createSupervisorMcp(hostTasks: HostTasks, loadHostLabel: () => P
           const at = new Date(task.updatedAt).toISOString().slice(0, 16).replace("T", " ")
           return (
             `${task.id}  本地状态 ${localStatus(task)}  ${at}  ${task.title}  (${task.directory})\n` +
-            `${submissionText(task)}回话来源：${replySource(task.replySource)}。`
+            `${submissionText(task)}\n${executionText(task)}回话来源：${replySource(task.replySource)}。`
           )
         })
         return text(lines.join("\n"))

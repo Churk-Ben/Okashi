@@ -7,8 +7,9 @@ import { redact, rejectCredentials, SafeError, safeMessage } from "../infra/safe
 import type { AnswerResult, DelegateInput, DelegateResult, HostTasks, QuestionDTO, TaskDTO, TaskView } from "./api.js"
 import type { HostConfig } from "./config.js"
 import { readEvent } from "./events.js"
+import { nativeResult, type NativeResult } from "./native-reply.js"
 import type { NotifyHost } from "./notify.js"
-import { HostSession, latestReply, PromptRejectedError } from "./session.js"
+import { HostSession, PromptRejectedError } from "./session.js"
 import {
   appendReply,
   createTask,
@@ -37,6 +38,7 @@ function taskDTO(task: Task): TaskDTO {
     hasSupervisor: !!task.supervisorSession,
     status: task.status,
     submission: input?.inputID ? (input.submission ?? "pending") : "legacy",
+    execution: input?.execution,
     replySource: task.turns.slice(turn + 1).findLast((item) => item.role === "host")?.replySource,
     updatedAt: task.updatedAt,
   }
@@ -68,16 +70,16 @@ async function snapshot(task: Task, after?: string): Promise<DelegateResult> {
   }
 }
 
-/** 只返回待保存的原生正文；已有询问或汇报时结束轮询，由等待方统一读取。 */
+/** 原生核对只读；已有询问或汇报时结束轮询，由等待方统一读取。 */
 async function waitForReply(
   session: HostSession | undefined,
   task: Task,
   turn: number,
-  since: number,
+  inputID: string,
   deadline: number,
   after?: string,
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<NativeResult | undefined> {
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
     const current = await loadTask(task.id)
@@ -98,9 +100,9 @@ async function waitForReply(
       if (budget <= 0) break
       const timeout = AbortSignal.timeout(budget)
       const read = signal ? AbortSignal.any([signal, timeout]) : timeout
-      const reply = latestReply(await session.messages(task.sessionID, 20, read), since)
+      const result = await nativeResult(session.messages(task.sessionID, read), inputID)
       read.throwIfAborted()
-      if (reply) return redact(reply)
+      if (result) return result
     } catch (error) {
       signal?.throwIfAborted()
       if (error instanceof Error && error.name === "TimeoutError") continue
@@ -199,15 +201,17 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     let task = await loadTask(taskID)
     if (!task) throw new SafeError(`没有这个任务：${taskID}`)
     const turn = lastSupervisorIndex(task)
-    const since = task.turns[turn]?.at ?? task.createdAt
+    const inputID = task.turns[turn]?.inputID
 
     const initial = await snapshot(task, after)
     signal?.throwIfAborted()
     if (
       initial.question ||
       initial.reply !== undefined ||
-      initial.task.submission === "legacy" ||
-      initial.task.submission === "rejected"
+      !inputID ||
+      initial.task.submission === "rejected" ||
+      initial.task.execution === "failed" ||
+      initial.task.execution === "interrupted"
     )
       return initial
 
@@ -215,8 +219,7 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
     const deadline = started + Math.floor(clampWait(waitSeconds, host.wait_seconds, host.max_wait_seconds) * 1000)
     if (Date.now() >= deadline) return initial
     // 本轮已有回话时只跟踪后续落盘事件，不能重复收录同一份原生正文。
-    const session =
-      recordedReply(task, turn) || initial.task.submission !== "accepted" ? undefined : await HostSession.connect(host)
+    const session = recordedReply(task, turn) ? undefined : await HostSession.connect(host)
     const id = randomUUID()
     const event = task.event
     task = await updateTask(task.id, (current) => {
@@ -226,23 +229,39 @@ export function createHostTasks(loadHost: () => Promise<HostConfig>, notify: Not
       registerWait(current, id, deadline)
     })
     if (!task.waits?.some((wait) => wait.id === id)) return snapshot(task, after)
-    let nativeReply: string | undefined
+    let result: NativeResult | undefined
+    let readError: unknown
     try {
-      nativeReply = await waitForReply(session, task, turn, since, deadline, after, signal)
+      result = await waitForReply(session, task, turn, inputID, deadline, after, signal)
       signal?.throwIfAborted()
+    } catch (error) {
+      readError = error
     } finally {
       // 同一次更新核对本轮回话并撤销自己的等待登记，避免收尾期间漏掉已落盘的汇报。
       task = await updateTask(task.id, (current) => {
         if (lastSupervisorIndex(current) !== turn) return false
         const ownWait = removeWait(current, id)
-        if (signal?.aborted || nativeReply === undefined || current.event !== event || recordedReply(current, turn))
+        const input = current.turns[turn]
+        if (
+          signal?.aborted ||
+          !result ||
+          input?.inputID !== inputID ||
+          input.submission === "rejected" ||
+          current.event !== event ||
+          recordedReply(current, turn) ||
+          current.status === "failed"
+        )
           return ownWait
-        appendReply(current, nativeReply, "native")
+        input.execution = result.execution
+        if (result.execution === "succeeded") appendReply(current, result.reply, "native")
+        else if (result.execution !== "unconfirmed") current.status = "failed"
       })
     }
     signal?.throwIfAborted()
     checkTurn(task, turn)
-    return snapshot(task, after)
+    const final = await snapshot(task, after)
+    if (readError && !final.question && final.reply === undefined) throw readError
+    return final
   }
 
   /** 读一个任务（以及它最后两句话），给 okashi_status 用。 */

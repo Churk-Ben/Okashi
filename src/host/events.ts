@@ -41,7 +41,10 @@ export async function readEvent(task: Task, after?: string) {
   })
   let next: TaskEvent | undefined
   if (after === undefined) {
-    next = events.find((item) => item.question?.status === "waiting") ?? events.find((item) => item.reply !== undefined)
+    next =
+      events.find((item) => item.question?.status === "waiting") ??
+      events.find((item) => item.replySource === "report") ??
+      events.find((item) => item.reply !== undefined)
   } else {
     const index = after === start ? -1 : events.findIndex((item) => item.cursor === after)
     if (index < 0 && after !== start) throw new SafeError("游标与当前任务或轮次不匹配，请不带 after 重新查看")

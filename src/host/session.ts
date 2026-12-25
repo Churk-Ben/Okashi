@@ -20,9 +20,25 @@ export interface OpenCodeMessage {
   id: string
   type: string
   time?: { created?: number; updated?: number; completed?: number }
-  content?: MessagePart[] | string
-  text?: string
+  content?: MessagePart[]
+  finish?: string
+  outcome?: string
+  error?: unknown
 }
+
+const messageTypes = new Set([
+  "agent-switched",
+  "model-switched",
+  "location-switched",
+  "user",
+  "synthetic",
+  "system",
+  "skill",
+  "shell",
+  "assistant",
+  "compaction",
+  "idle",
+])
 
 /** 指定输入 ID 的投递被服务明确拒绝，供调用方与结果未知区分。 */
 export class PromptRejectedError extends SafeError {
@@ -58,25 +74,16 @@ export async function findService(configured = ""): Promise<ServiceInfo> {
 
 /** 一条消息里的正文：只取 text 部分，跳过 reasoning 之类的块。 */
 export function messageText(message: OpenCodeMessage): string {
-  if (typeof message.content === "string") return message.content
-  if (!Array.isArray(message.content)) return typeof message.text === "string" ? message.text : ""
-  return message.content
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n")
-    .trim()
-}
-
-/** 从新到旧的消息里，找 since 之后最新的那条有正文的助手回复。 */
-export function latestReply(messages: OpenCodeMessage[], since: number): string | undefined {
-  for (const message of messages) {
-    if (message.type !== "assistant") continue
-    const created = message.time?.created ?? 0
-    if (created < since) break
-    const text = messageText(message)
-    if (text) return text
+  if (!Array.isArray(message?.content)) throw new SafeError("OpenCode 服务返回的消息正文无效，请检查接口版本")
+  const text: string[] = []
+  for (const part of message.content) {
+    if (!part || typeof part !== "object" || Array.isArray(part) || !["text", "reasoning", "tool"].includes(part.type))
+      throw new SafeError("OpenCode 服务返回的消息正文无效，请检查接口版本")
+    if (part.type !== "text") continue
+    if (typeof part.text !== "string") throw new SafeError("OpenCode 服务返回的消息正文无效，请检查接口版本")
+    text.push(part.text)
   }
-  return undefined
+  return text.join("\n").trim()
 }
 
 export class HostSession {
@@ -188,17 +195,51 @@ export class HostSession {
     )
   }
 
-  async messages(sessionID: string, limit = 20, signal?: AbortSignal): Promise<OpenCodeMessage[]> {
-    const data = (await this.readJSON(
-      await this.call(
-        "GET",
-        `/api/session/${encodeURIComponent(sessionID)}/message?order=desc&limit=${limit}`,
-        undefined,
+  /** 从新到旧按需翻页；调用方到达轮次边界后退出即可停止读取。 */
+  async *messages(sessionID: string, signal?: AbortSignal): AsyncGenerator<OpenCodeMessage> {
+    let cursor: string | undefined
+    const cursors = new Set<string>()
+    const ids = new Set<string>()
+    while (true) {
+      signal?.throwIfAborted()
+      const query =
+        cursor === undefined
+          ? new URLSearchParams({ order: "desc", limit: "20" })
+          : new URLSearchParams({ cursor, limit: "20" })
+      const page = (await this.readJSON(
+        await this.call("GET", `/api/session/${encodeURIComponent(sessionID)}/message?${query}`, undefined, signal),
         signal,
-      ),
-      signal,
-    )) as { data?: unknown } | null
-    if (!Array.isArray(data?.data)) throw new SafeError("OpenCode 服务返回的消息列表无效，请检查接口版本")
-    return data.data
+      )) as { data?: OpenCodeMessage[]; cursor?: { next?: unknown; previous?: unknown } | null } | null
+      if (!Array.isArray(page?.data)) throw new SafeError("OpenCode 服务返回的消息列表无效，请检查接口版本")
+      if (!page.cursor || typeof page.cursor !== "object" || Array.isArray(page.cursor))
+        throw new SafeError("OpenCode 服务返回的消息游标无效，请检查接口版本")
+      const { next, previous } = page.cursor
+      if (previous !== undefined && previous !== null && typeof previous !== "string")
+        throw new SafeError("OpenCode 服务返回的消息游标无效，请检查接口版本")
+      if (next !== undefined && next !== null) {
+        if (typeof next !== "string" || !next || cursors.has(next))
+          throw new SafeError("OpenCode 服务返回的消息游标无效，请检查接口版本")
+        cursors.add(next)
+      }
+      for (const message of page.data) {
+        signal?.throwIfAborted()
+        if (
+          !message ||
+          typeof message !== "object" ||
+          Array.isArray(message) ||
+          typeof message.id !== "string" ||
+          !message.id.startsWith("msg_") ||
+          typeof message.type !== "string" ||
+          !messageTypes.has(message.type) ||
+          ids.has(message.id)
+        )
+          throw new SafeError("OpenCode 服务返回的消息标识或类型无效，请检查接口版本")
+        ids.add(message.id)
+        yield message
+      }
+      signal?.throwIfAborted()
+      if (typeof next !== "string") return
+      cursor = next
+    }
   }
 }
