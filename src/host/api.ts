@@ -35,6 +35,8 @@ export interface DelegateResult {
   /** host 中途问 supervisor 的小决策；带回去让 supervisor 用 okashi_answer 回答。 */
   question?: QuestionDTO
   stillRunning: boolean
+  /** 本轮已读事件的游标；等待超时不推进，供下一次 after 原样使用。 */
+  cursor?: string
 }
 
 export interface TaskView {
@@ -56,6 +58,7 @@ export interface HostTasks {
   delegate(input: DelegateInput): Promise<DelegateResult>
   recentTasks(limit?: number): Promise<TaskDTO[]>
   viewTask(taskID: string): Promise<TaskView>
-  waitTask(taskID: string, waitSeconds?: number, signal?: AbortSignal): Promise<DelegateResult>
+  /** 不传 after 时重读本轮未答询问或首条汇报；传入后只取同轮后续事件。 */
+  waitTask(taskID: string, waitSeconds?: number, signal?: AbortSignal, after?: string): Promise<DelegateResult>
   answerQuestion(questionID: string, answer: string): Promise<AnswerResult>
 }

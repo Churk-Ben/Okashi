@@ -12,6 +12,7 @@ import { createQuestion, createTask, newQuestion, newTask, updateTask } from "..
 
 const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js")
 const taskID = /t_[0-9a-f]{8}/
+const cursor = (response) => response.match(/^after: (\S+)$/m)[1]
 
 async function openClient(fake, miyu, service = "supervisor-mcp") {
   const transport = new StdioClientTransport({
@@ -162,7 +163,7 @@ test("新建和续接任务都用 okashi_wait 取回话，沿用同一会话", a
 })
 
 test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续等答复和回话", async () => {
-  const fake = await startFakeOpenCode({ replyDelayMs: 2000 })
+  const fake = await startFakeOpenCode({ replyDelayMs: 60000 })
   const miyu = await startFakeMiyu()
   const client = await openClient(fake, miyu)
   const host = await openClient(fake, miyu, "host-mcp")
@@ -174,10 +175,10 @@ test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续�
     })
     const task = delegated.match(taskID)[0]
     const waiting = call(client, "okashi_wait", { task, wait_seconds: 5 })
-    for (let i = 0; i < 50 && !(await taskRecord(fake, task)).waitingSince; i++) {
+    for (let i = 0; i < 50 && !(await taskRecord(fake, task)).waits?.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
-    assert.ok((await taskRecord(fake, task)).waitingSince)
+    assert.equal((await taskRecord(fake, task)).waits.length, 1)
     const asked = await call(host, "supervisor_ask", { question: "要不要动 X？", task })
     const question = asked.match(/q_[0-9a-f]{8}/)[0]
 
@@ -185,13 +186,14 @@ test("okashi_wait 带回中途提问，不重复唤醒门户，双方可继续�
     assert.ok(out.includes(question))
     assert.match(out, /要不要动 X？/)
     assert.equal(miyu.messages.length, 0)
-    assert.equal((await taskRecord(fake, task)).waitingSince, undefined)
+    assert.equal((await taskRecord(fake, task)).waits, undefined)
 
     const [answer] = await Promise.all([
       call(host, "supervisor_wait", { question, wait_seconds: 5 }),
       call(client, "okashi_answer", { question, answer: "先别动 X" }),
     ])
     assert.match(answer, /先别动 X/)
+    fake.finish([...fake.sessions.values()][0])
     const waited = await call(client, "okashi_wait", { task, wait_seconds: 5 })
     assert.match(waited, /先别动 X/)
   } finally {
@@ -224,6 +226,16 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
     assert.equal(session.done, false)
     assert.equal(session.prompts.length, 1)
 
+    // 遗留时间标记和过期登记不能抑制唤醒。
+    const path = join(fake.home, "tasks", id + ".json")
+    await writeFile(
+      path,
+      JSON.stringify({
+        ...(await taskRecord(fake, id)),
+        waitingSince: Date.now(),
+        waits: [{ id: "expired", turn: 0, nextEvent: 1, expiresAt: Date.now() - 1 }],
+      }),
+    )
     await call(host, "supervisor_report", {
       message: "阶段汇报：已经定位到重复读取配置。\nAPI_KEY=PRIVATE_REPORT",
       task: id,
@@ -244,7 +256,23 @@ test("旧配置不阻塞转达，host 汇报自动唤醒门户", async () => {
     const question = (await call(host, "supervisor_ask", { task: id, question: "需要继续吗？" })).match(
       /q_[a-f0-9]{8}/,
     )[0]
-    assert.ok((await call(client, "okashi_wait", { task: id, wait_seconds: 0 })).includes(question))
+    const next = (after) => call(client, "okashi_wait", { task: id, wait_seconds: 0, after })
+    const pending = await next(cursor(waited))
+    assert.ok(pending.includes(question))
+    assert.equal(await next(), pending)
+    await call(client, "okashi_answer", { question, answer: "继续" })
+    assert.equal(cursor(await next(cursor(pending))), cursor(pending))
+    await call(host, "supervisor_report", { task: id, message: "最终汇报" })
+    const final = await next(cursor(pending))
+    assert.ok(final.includes("最终汇报"))
+    assert.equal(await next(cursor(waited)), final)
+    assert.equal(await next(), waited)
+    await call(client, "okashi_delegate", { task: id, message: "下一轮" })
+    assert.equal(
+      (await client.callTool({ name: "okashi_wait", arguments: { task: id, after: cursor(final), wait_seconds: 0 } }))
+        .isError,
+      true,
+    )
   } finally {
     await host.close()
     await client.close()
@@ -295,7 +323,7 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     const cleanup = (async () => {
       for await (const _ of changes) {
         const current = await taskRecord(fake, task)
-        if (current.waitingSince === undefined) return current
+        if (!current.waits?.length) return current
       }
     })()
     controller.abort()
@@ -308,14 +336,19 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     await first.reached
     const oldWait = other.callTool({ name: "okashi_wait", arguments: { task, wait_seconds: 5 } })
     await old.reached
-    const oldMarker = (await taskRecord(fake, task)).waitingSince
+    const active = (await taskRecord(fake, task)).waits
+    assert.equal(new Set(active.map((w) => w.id)).size, 2)
+    const oldMarker = active[1].id
 
     // 汇报落盘时，两个等待都已取得旧快照并停在读原生消息处。
     await call(host, "supervisor_report", { task, message: "调查进展" })
     first.release(nativeReply("不应覆盖汇报的原生正文"))
     assert.ok((await firstWait).includes("调查进展"))
     const reported = await taskRecord(fake, task)
-    assert.equal(reported.waitingSince, oldMarker)
+    assert.deepEqual(
+      reported.waits.map((w) => w.id),
+      [oldMarker],
+    )
     assert.deepEqual(
       reported.turns.map((turn) => turn.text),
       ["首轮调查", "调查进展"],
@@ -327,13 +360,16 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     ])
     const latestWait = call(client, "okashi_wait", { task, wait_seconds: 5 })
     await latest.reached
-    const latestMarker = (await taskRecord(fake, task)).waitingSince
+    const latestMarker = (await taskRecord(fake, task)).waits[0].id
     assert.notEqual(latestMarker, oldMarker)
 
     old.release(nativeReply("旧轮迟到的原生正文"))
     assert.equal((await oldWait).isError, true)
     const continued = await taskRecord(fake, task)
-    assert.equal(continued.waitingSince, latestMarker)
+    assert.deepEqual(
+      continued.waits.map((w) => w.id),
+      [latestMarker],
+    )
     assert.equal(continued.status, "running")
     assert.deepEqual(
       continued.turns.filter((turn) => turn.role === "host").map((turn) => turn.text),
@@ -350,9 +386,10 @@ test("并发等待、续接和汇报保留所有轮次，旧等待不清除新�
     latest.release(nativeReply("当前轮回话"))
     await latestWait
     const done = await taskRecord(fake, task)
-    assert.equal(done.waitingSince, undefined)
+    assert.equal(done.waits, undefined)
     assert.equal(done.status, "replied")
-    assert.deepEqual(done.turns, [...continued.turns, { role: "host", text: "当前轮回话", at: done.turns.at(-1).at }])
+    assert.deepEqual(done.turns.slice(0, -1), continued.turns)
+    assert.equal(done.turns.at(-1).text, "当前轮回话")
     assert.deepEqual(await readdir(join(fake.home, "tasks")), [task + ".json"])
   } finally {
     for (const gate of [cancelled, first, old, latest]) gate.release([])

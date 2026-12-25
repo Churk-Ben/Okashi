@@ -224,8 +224,10 @@ export function registerHostTools(
   )
 
   function renderAsk(result: AskResult, supervisorLabel: string): string {
-    const { question, answer, triggerError } = result
+    const { question, answer, triggerError, waiterMatched } = result
     if (answer !== undefined) return `询问 ${question.id} 已答复：\n${answer}`
+    if (waiterMatched)
+      return `询问 ${question.id} 已落盘，由匹配的本轮等待方取回；尚未确认 ${supervisorLabel}（父会话 ${question.supervisorSession}）收到。可用 supervisor_wait 等答复。`
     if (triggerError)
       return `询问 ${question.id} 已落盘，但自动唤醒门户失败：${triggerError}。门户可用 okashi_wait 取到问题，你可以用 supervisor_wait 等答复。`
     return `询问 ${question.id} 待 ${supervisorLabel}（父会话 ${question.supervisorSession}）答复。首个答复保存后会尝试唤醒你；未收到通知时用 supervisor_wait 取回，同答重试不会再次唤醒。`
@@ -242,7 +244,7 @@ export function registerHostTools(
       title: "向门户汇报",
       description:
         "向门户简报方案、进展和验收结果。派发实现任务或自己修改前必须汇报方案，简单任务也先用一句话说明打算。需确认的事项另用 supervisor_ask。" +
-        "消息先落盘，再尝试唤醒门户，不阻塞当前会话。task 不填时按当前 OpenCode 会话找任务；无门户直接指挥时向用户汇报。",
+        "消息先落盘；匹配本轮有效等待时由等待方取回，否则尝试唤醒门户，不阻塞当前会话。task 不填时按当前 OpenCode 会话找任务；无门户直接指挥时向用户汇报。",
       inputSchema: {
         message: z.string().describe("给门户的简报：实施方案，或进展与验收结果；附必要证据、风险和待确认项"),
         task: z.string().optional().describe("Okashi 任务 ID；不填就从当前 OpenCode 会话找"),
@@ -252,10 +254,10 @@ export function registerHostTools(
       try {
         const result = await reportToSupervisor({ message, task, hostSessionID: hostSessionOf(extra) })
         const lines = [`已记下给门户的汇报（任务 ${result.task.id}《${result.task.title}》）。`]
-        if (!result.delivered) {
+        if (result.waiterMatched) {
+          lines.push("本轮汇报由匹配的等待方取回，尚未确认门户收到；未主动唤醒门户。")
+        } else if (!result.delivered) {
           lines.push(`但自动唤醒门户没成功：${result.error}。消息已落盘，门户之后可用 okashi_wait 取回。`)
-        } else if (result.task.waitingSince !== undefined) {
-          lines.push("门户正在等这个任务，会直接看到这条汇报。")
         } else {
           lines.push("已自动唤醒门户。")
         }
@@ -272,7 +274,7 @@ export function registerHostTools(
       title: "问 supervisor",
       description:
         "向门户确认重大决策、需求或方案中的歧义，以及超出授权、影响目标或限制的事项。写清问题、影响和必要上下文；授权内的小决策自主判断。" +
-        "问题落盘并投递后立即返回询问 ID，首个答复保存后尝试唤醒你；未收到通知时用 supervisor_wait 取回，同答重试不会再次唤醒。确认前暂停相关实施，可继续其他工作；门户仍待用户确认时继续等待。" +
+        "问题落盘后立即返回询问 ID；匹配本轮有效等待时由等待方取回，否则尝试唤醒门户。首个答复保存后尝试唤醒你；未收到通知时用 supervisor_wait 取回，同答重试不会再次唤醒。确认前暂停相关实施，可继续其他工作；门户仍待用户确认时继续等待。" +
         "无门户直接指挥时向用户确认。",
       inputSchema: {
         question: z.string().describe("要问 supervisor 的具体问题，带上判断需要的最小上下文"),

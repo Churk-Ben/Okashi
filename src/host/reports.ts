@@ -2,7 +2,7 @@
 
 import type { SupervisorDelivery } from "../supervisor/api.js"
 import { redact, SafeError, safeMessage } from "../infra/safety.js"
-import { listTasks, loadTask, updateTask, type Task } from "./store.js"
+import { appendReply, lastSupervisorIndex, listTasks, loadTask, updateTask, type Task } from "./store.js"
 
 export interface ReportInput {
   /** 给门户的汇报：完成了什么、改动或证据、遗留风险和需要决定的事。 */
@@ -16,6 +16,8 @@ export interface ReportInput {
 export interface ReportResult {
   task: Task
   delivered: boolean
+  /** 落盘时匹配到本轮有效等待，不表示门户已经取回。 */
+  waiterMatched?: boolean
   error?: string
 }
 
@@ -27,7 +29,7 @@ export async function findTask(input: { task?: string; hostSessionID?: string })
 }
 
 export function createReporter(delivery: SupervisorDelivery) {
-  /** 消息先落盘；门户正在同步等待时，由等待方直接带回。 */
+  /** 消息先落盘；匹配到本轮有效等待时交由等待方取回，否则尝试唤醒。 */
   return async function reportToSupervisor(input: ReportInput): Promise<ReportResult> {
     const message = redact(input.message.trim())
     if (!message) throw new SafeError("message 不能是空的")
@@ -35,11 +37,13 @@ export function createReporter(delivery: SupervisorDelivery) {
     if (!found) {
       throw new SafeError("找不到对应的 Okashi 任务：确认这是门户通过 okashi_delegate 转来的活，或者直接给 task")
     }
+    let waiterMatched = false
     const task = await updateTask(found.id, (current) => {
-      current.turns.push({ role: "host", text: message, at: Date.now() })
-      current.status = "replied"
+      if (lastSupervisorIndex(current) !== lastSupervisorIndex(found))
+        throw new SafeError("任务已续接，请核对当前轮次后再汇报")
+      waiterMatched = appendReply(current, message)
     })
-    if (task.waitingSince !== undefined) return { task, delivered: true }
+    if (waiterMatched) return { task, delivered: false, waiterMatched: true }
     try {
       if (!task.supervisorSession) {
         throw new SafeError(
