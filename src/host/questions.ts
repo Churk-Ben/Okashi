@@ -1,5 +1,6 @@
 /** 宿主询问门户：先保存问题，再按等待登记决定是否投递唤醒。 */
 
+import { setTimeout as sleep } from "node:timers/promises"
 import { clampWait } from "../infra/validation.js"
 import { redact, SafeError, safeMessage } from "../infra/safety.js"
 import type { SupervisorDelivery } from "../supervisor/api.js"
@@ -23,23 +24,31 @@ export interface AskResult {
   triggerError?: string
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
 export function createQuestions(
   delivery: SupervisorDelivery,
   loadWait: () => Promise<{ wait_seconds: number; max_wait_seconds: number }>,
 ) {
-  /** 等某个询问的答复，超时后仍可凭询问 ID 取回。 */
-  async function waitAnswer(questionID: string, waitSeconds?: number): Promise<AskResult> {
-    const options = await loadWait()
-    const deadline = Date.now() + clampWait(waitSeconds, options.wait_seconds, options.max_wait_seconds) * 1000
-    for (;;) {
-      const question = await loadQuestion(questionID)
-      if (!question) throw new SafeError(`没有这个询问：${questionID}`)
-      if (question.status === "answered") return { question, answer: redact(question.answer ?? ""), waiting: false }
-      if (question.status === "failed") throw new SafeError("门户未能答复，请核对原询问")
-      if (Date.now() >= deadline) return { question, waiting: true }
-      await sleep(200)
+  /** 等某个询问的答复；取消只结束本次等待，之后仍可凭询问 ID 取回。 */
+  async function waitAnswer(questionID: string, waitSeconds?: number, signal?: AbortSignal): Promise<AskResult> {
+    const startedAt = Date.now()
+    try {
+      signal?.throwIfAborted()
+      const options = await loadWait()
+      const deadline = startedAt + clampWait(waitSeconds, options.wait_seconds, options.max_wait_seconds) * 1000
+      for (;;) {
+        signal?.throwIfAborted()
+        const question = await loadQuestion(questionID)
+        signal?.throwIfAborted()
+        if (!question) throw new SafeError(`没有这个询问：${questionID}`)
+        if (question.status === "answered") return { question, answer: redact(question.answer ?? ""), waiting: false }
+        if (question.status === "failed") throw new SafeError("门户未能答复，请核对原询问")
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) return { question, waiting: true }
+        await sleep(Math.min(200, remaining), undefined, { signal })
+      }
+    } catch (error) {
+      if (signal?.aborted) throw new SafeError("本次等待已取消")
+      throw error
     }
   }
 

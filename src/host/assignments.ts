@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto"
 import { realpath } from "node:fs/promises"
 import { isAbsolute } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 import { redact, rejectCredentials, SafeError } from "../infra/safety.js"
 import { clampWait, composePrompt } from "../infra/validation.js"
 import type { NotifyHost } from "./notify.js"
@@ -40,8 +41,6 @@ export interface DispatchResult {
   reply?: string
   stillRunning: boolean
 }
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function summarize(text: string): string {
   const first = text.trim().split(/\r?\n/)[0] ?? ""
@@ -268,25 +267,38 @@ export function createAssignments(
     return result(structuredClone(worker))
   }
 
-  /** 主动等待只跟踪调用时的轮次，避免把续派的结果当作本轮回话。 */
-  async function waitWorker(workerID: string, waitSeconds?: number): Promise<DispatchResult> {
-    let worker = await requireWorker(workerID)
-    if (worker.status === "running") {
-      const config = await loadWorkerConfig()
-      const deadline = Date.now() + clampWait(waitSeconds, config.wait_seconds, config.max_wait_seconds) * 1000
-      const index = worker.turns.length - 1
-      while (worker.status === "running" && Date.now() < deadline) {
-        await sleep(Math.min(300, Math.max(1, deadline - Date.now())))
-        worker = await requireWorker(workerID)
-        if (worker.turns.findLastIndex((t) => t.role === "host") !== index)
-          throw new SafeError("力工已续派，请用 worker_status 核对当前轮次")
+  /** 主动等待只跟踪调用时的轮次；取消只结束等待，不影响执行或提醒。 */
+  async function waitWorker(workerID: string, waitSeconds?: number, signal?: AbortSignal): Promise<DispatchResult> {
+    const startedAt = Date.now()
+    try {
+      signal?.throwIfAborted()
+      let worker = await requireWorker(workerID)
+      signal?.throwIfAborted()
+      if (worker.status === "running") {
+        const config = await loadWorkerConfig()
+        signal?.throwIfAborted()
+        const deadline = startedAt + clampWait(waitSeconds, config.wait_seconds, config.max_wait_seconds) * 1000
+        const index = worker.turns.length - 1
+        while (worker.status === "running") {
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) break
+          await sleep(Math.min(300, remaining), undefined, { signal })
+          signal?.throwIfAborted()
+          worker = await requireWorker(workerID)
+          signal?.throwIfAborted()
+          if (worker.turns.findLastIndex((t) => t.role === "host") !== index)
+            throw new SafeError("力工已续派，请用 worker_status 核对当前轮次")
+        }
       }
+      if (worker.status === "failed")
+        throw new SafeError(
+          `worker 这轮失败了：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
+        )
+      return result(worker)
+    } catch (error) {
+      if (signal?.aborted) throw new SafeError("本次等待已取消")
+      throw error
     }
-    if (worker.status === "failed")
-      throw new SafeError(
-        `worker 这轮失败了：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
-      )
-    return result(worker)
   }
 
   interface WorkerView {

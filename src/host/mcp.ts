@@ -145,9 +145,9 @@ export function registerHostTools(
         wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
       },
     },
-    async ({ worker, wait_seconds }) => {
+    async ({ worker, wait_seconds }, extra) => {
       try {
-        return text(render(await waitWorker(worker, wait_seconds), await workerLabel()))
+        return text(render(await waitWorker(worker, wait_seconds, extra.signal), await workerLabel()))
       } catch (error) {
         return failure(error)
       }
@@ -304,9 +304,9 @@ export function registerHostTools(
         wait_seconds: z.number().optional().describe("最多等多少秒，默认 60，最多 300"),
       },
     },
-    async ({ question, wait_seconds }) => {
+    async ({ question, wait_seconds }, extra) => {
       try {
-        return text(renderAsk(await waitAnswer(question, wait_seconds), await supervisorLabel()))
+        return text(renderAsk(await waitAnswer(question, wait_seconds, extra.signal), await supervisorLabel()))
       } catch (error) {
         return failure(error)
       }
