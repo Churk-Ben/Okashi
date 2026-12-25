@@ -1,4 +1,4 @@
-/** 给 host（宿主，OpenCode）用的 MCP 服务（stdio）：管理 worker（劳务派遣，Codex CLI），有事还能问 supervisor。 */
+/** 给 host（宿主，OpenCode）用的 MCP 服务（stdio）：管理力工，有事还能问 supervisor。 */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
@@ -6,6 +6,7 @@ import { z } from "zod"
 import { askSupervisor, waitAnswer, type AskResult } from "./core/ask.js"
 import { loadConfig } from "./core/config.js"
 import { reportToSupervisor } from "./core/relay.js"
+import type { Worker } from "./core/store.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker, type DispatchResult } from "./core/worker.js"
 
 const VERSION = "0.1.0"
@@ -22,10 +23,21 @@ function failure(error: unknown): ToolResult {
   return { content: [{ type: "text", text: `出错了：${(error as Error).message}` }], isError: true }
 }
 
+function harnessDetails(worker: Worker) {
+  const harness = worker.harness === undefined ? "codex" : worker.harness
+  return {
+    harness,
+    model: worker.settings?.model || (worker.settings ? "（未指定，随原生默认）" : "（未记录）"),
+    session:
+      (harness === "opencode" ? worker.workerSessionID : harness === "codex" ? worker.threadID : undefined) ??
+      "（尚未取得）",
+  }
+}
+
 function render(result: DispatchResult, label: string, watch?: "set" | "cancel"): string {
   const { worker, reply } = result
-  const thread = worker.threadID ? `，Codex thread ${worker.threadID}` : ""
-  const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}${thread}，状态 ${worker.status}。`
+  const { harness, model, session } = harnessDetails(worker)
+  const head = `力工 ${worker.id}《${worker.title}》，目录 ${worker.directory}，Harness ${harness}，模型 ${model}，原生会话 ${session}，状态 ${worker.status}。`
   if (!result.stillRunning) {
     if (worker.status === "failed") throw new Error(`${head}失败原因：${worker.error ?? "未知错误"}`)
     return `${head}\n${label} 的回话：\n${reply ?? "（没有回话）"}`
@@ -43,8 +55,8 @@ server.registerTool(
   {
     title: "派活给 worker",
     description:
-      "派 worker（Codex CLI）在 directory 中调查、实现、验证或审查；默认可改文件、跑命令，不等待审批。可先派只读调查，实现按已汇报方案的步骤派发。" +
-      "新力工必填 directory，续派带 worker ID。投递后立即返回 ID，可结束本次响应。" +
+      "派 worker 在 directory 中调查、实现、验证或审查；默认使用配置中的 Harness 与模型（初始为 Codex），Codex 沙箱和审批由配置决定。OpenCode 沿用原生权限，不受 Codex 沙箱或审批设置约束，只读 Codex 的限制不能跨 Harness 沿用。可先派只读调查，实现按已汇报方案的步骤派发。" +
+      "新力工必填 directory，可选 harness、model；OpenCode 须先启用。续派只带 worker ID 和指令，不传 harness 或 model，沿用原会话和快照，OpenCode 禁用后不能续派。投递后立即返回 ID，可结束本次响应。" +
       "完成、失败或执行超时后自动唤醒派活会话；中途提醒用 worker_watch，缺少会话或未收到通知用 worker_wait 或 worker_status。取回结果后由宿主按方案验收并汇报。",
     inputSchema: {
       prompt: z
@@ -53,11 +65,26 @@ server.registerTool(
       directory: z.string().optional().describe("新力工必填：worker 干活的项目目录"),
       worker: z.string().optional().describe("已有力工的 ID；不填就新开一个"),
       title: z.string().optional().describe("新力工的标题；不填从第一句话截"),
+      harness: z.enum(["codex", "opencode"]).optional().describe("仅新建时选择；省略沿用 worker_agent.backend"),
+      model: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe("仅新建时覆盖模型；Codex 用原生名称，OpenCode 用 provider/model[#variant]"),
     },
   },
-  async ({ prompt, directory, worker, title }, extra) => {
+  async ({ prompt, directory, worker, title, harness, model }, extra) => {
     try {
-      const result = await dispatch({ prompt, directory, worker, title, opencodeSession: opencodeSessionOf(extra) })
+      const result = await dispatch({
+        prompt,
+        directory,
+        worker,
+        title,
+        harness,
+        model,
+        opencodeSession: opencodeSessionOf(extra),
+      })
       return text(render(result, (await loadConfig()).worker_agent.label))
     } catch (error) {
       return failure(error)
@@ -121,20 +148,23 @@ server.registerTool(
   {
     title: "力工状态",
     description:
-      "立即查看力工状态、派活轮次、会话、目录、Codex thread、最近派活、回话和失败原因。收到通知后可核对轮次。",
+      "立即查看力工状态、派活轮次、通知宿主、目录、Harness、所选模型、原生会话、最近派活、回话和失败原因。收到通知后可核对轮次。",
     inputSchema: { worker: z.string().describe("力工 ID") },
   },
   async ({ worker }) => {
     try {
       const { worker: found, lastPrompt, lastReply } = await viewWorker(worker)
       const prompts = found.turns.filter((turn) => turn.role === "host")
+      const { harness, model, session } = harnessDetails(found)
       const lines = [
         `力工 ${found.id}《${found.title}》`,
         `状态：${found.status}`,
         `本轮派活：第 ${prompts.length} 轮，派活时间 ${prompts.at(-1)?.at ?? "（未记录）"}`,
         `本轮派活会话：${found.opencodeSession ?? "（未记录，无法自动唤醒，请用 worker_wait 或 worker_status）"}`,
         `目录：${found.directory}`,
-        `Codex thread：${found.threadID ?? "（还没有）"}`,
+        `Harness：${harness}`,
+        `所选模型：${model}`,
+        `原生会话：${session}`,
         `最近派活：${lastPrompt ?? "（还没有）"}`,
         `最近回话${found.status !== "done" && lastReply !== undefined ? "（之前轮次）" : ""}：${lastReply ?? "（还没有）"}`,
       ]
@@ -150,7 +180,7 @@ server.registerTool(
   "worker_list",
   {
     title: "力工列表",
-    description: "列出最近用过的力工（ID、标题、状态、目录、更新时间）。",
+    description: "列出最近用过的力工（ID、标题、状态、Harness、所选模型、原生会话、目录、更新时间）。",
     inputSchema: { limit: z.number().optional().describe("最多几条，默认 10") },
   },
   async ({ limit }) => {
@@ -159,7 +189,8 @@ server.registerTool(
       if (workers.length === 0) return text("还没有力工。")
       const lines = workers.map((worker) => {
         const at = new Date(worker.updatedAt).toISOString().slice(0, 16).replace("T", " ")
-        return `${worker.id}  ${worker.status}  ${at}  ${worker.title}  (${worker.directory})`
+        const { harness, model, session } = harnessDetails(worker)
+        return `${worker.id}  ${worker.status}  ${at}  ${worker.title}  (${worker.directory})  Harness ${harness}  模型 ${model}  原生会话 ${session}`
       })
       return text(lines.join("\n"))
     } catch (error) {

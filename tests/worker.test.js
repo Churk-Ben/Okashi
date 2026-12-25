@@ -10,6 +10,11 @@ import { OpenCode } from "../dist/core/opencode.js"
 import { loadWorker, saveWorker } from "../dist/core/store.js"
 import { dispatch, recentWorkers, viewWorker, waitWorker, watchWorker } from "../dist/core/worker.js"
 
+const modelErrorEvent = {
+  type: "error",
+  message: JSON.stringify({ error: { code: "model_not_found", message: "PRIVATE_MODEL" } }),
+}
+
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "okashi-worker-"))
   const oldHome = process.env.OKASHI_HOME
@@ -38,6 +43,15 @@ async function fixture(t) {
         yield { type: "item.started", item: { type: "command_execution", command: "PRIVATE_COMMAND" } }
         events.emit("started")
         const [text] = await next
+        if (text instanceof Error) throw text
+        if (Array.isArray(text)) {
+          yield* text
+          return
+        }
+        if (text && typeof text === "object") {
+          yield { type: "turn.failed", error: text }
+          return
+        }
         if (!text) {
           yield { type: "turn.failed", error: { message: "PRIVATE_ERROR" } }
           return
@@ -72,6 +86,10 @@ async function fixture(t) {
 test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧记录回退当前配置", async (t) => {
   const { messages, events, runs, finish, errors } = await fixture(t)
   t.mock.timers.enable({ apis: ["setTimeout"] })
+  const create = { directory: "E:/fake/project", prompt: "检查" }
+  await assert.rejects(dispatch({ ...create, harness: "unknown" }))
+  await assert.rejects(dispatch({ ...create, model: "  " }))
+  await assert.rejects(dispatch({ ...create, harness: "opencode", model: "provider/model" }))
   const first = await dispatch({
     prompt: "先查启动为什么慢。",
     directory: "E:/fake/project",
@@ -81,6 +99,7 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   const a = { worker, opencodeSession: "host_a" }
   const b = { worker, opencodeSession: "host_b" }
   assert.equal(first.stillRunning, true)
+  assert.equal(first.worker.harness, "codex")
   assert.equal(first.worker.turns[0].text, "先查启动为什么慢。")
   assert.equal(runs[0].id, undefined)
   assert.match(runs[0].input, /力工（worker/)
@@ -117,7 +136,12 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   assert.equal((await waitWorker(worker, 0)).stillRunning, true)
   await watchWorker(a)
   const report = "Basic usage\ntoken: number\nsecret: boolean"
-  const done = await finish(`${report}\nBearer PRIVATE_KEY`)
+  const done = await finish([
+    modelErrorEvent,
+    { type: "item.completed", item: { type: "agent_message", text: "PRIVATE_INTERMEDIATE" } },
+    { type: "item.completed", item: { type: "agent_message", text: `${report}\nBearer PRIVATE_KEY` } },
+    { type: "turn.completed" },
+  ])
   assert.equal(done.session, "host_a")
   assert.equal(done.saved.status, "done")
   assert.ok(done.text.includes(report))
@@ -131,6 +155,7 @@ test("按轮派活、提醒和回传，续派沿用线程和权限快照，旧�
   await writeFile(
     process.env.OKASHI_CONFIG,
     `[worker_agent]
+backend = "opencode"
 initial_prompt = "配置变更后的首轮提示"
 [worker_agent.codex]
 model = "fake-model"
@@ -139,7 +164,9 @@ approval_policy = "on-request"
 skip_git_repo_check = false
 `,
   )
+  await assert.rejects(dispatch({ ...create, model: "missing-provider" }))
   const next = { ...b, prompt: "再修掉重复读取。" }
+  await assert.rejects(dispatch({ ...next, model: "fake-model" }))
   const results = await Promise.allSettled([dispatch(next), other.dispatch(next)])
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1)
   assert.equal(runs.length, 2)
@@ -170,11 +197,13 @@ skip_git_repo_check = false
 
   t.mock.timers.reset()
   const legacy = await loadWorker(worker)
+  delete legacy.harness
   delete legacy.settings
   await saveWorker(legacy)
   const third = await dispatch({ worker, prompt: "复核" })
   assert.equal(third.worker.opencodeSession, undefined)
   assert.equal(third.worker.settings, undefined)
+  assert.equal(third.worker.harness, undefined)
   assert.equal(runs[2].id, done.saved.threadID)
   assert.equal(runs[2].input, "复核")
   assert.deepEqual(runs[2].options, {
@@ -193,6 +222,15 @@ skip_git_repo_check = false
   assert.equal(view.worker.settings, undefined)
   assert.deepEqual(await recentWorkers(), [view.worker])
   assert.equal(messages.length, 3)
+
+  view.worker.harness = "opencode"
+  view.worker.settings = { agent: "", model: "" }
+  view.worker.status = "failed"
+  await saveWorker(view.worker)
+  await assert.rejects(dispatch({ worker, prompt: "核对缺少原生 ID 的失败记录" }))
+  view.worker.harness = "unknown"
+  await saveWorker(view.worker)
+  await assert.rejects(dispatch({ worker, prompt: "核对未知 Harness 记录" }))
 })
 
 test("执行超时落盘后通知，迟到事件不能改写已续派的结果", async (t) => {
@@ -223,9 +261,24 @@ test("执行超时落盘后通知，迟到事件不能改写已续派的结果",
   assert.equal(messages.length, 2)
 })
 
-test("终态保存失败仍向派活会话发送一次脱敏结果和警示", async (t) => {
-  const { messages, finish } = await fixture(t)
-  const { worker } = await dispatch({ directory: "E:/fake/project", prompt: "检查", opencodeSession: "host_a" })
+test("Codex 模型覆盖保留权限，保存失败仍通知，已知失败给安全提示且不猜测未知错误", async (t) => {
+  const { messages, runs, finish } = await fixture(t)
+  const create = {
+    directory: "E:/fake/project",
+    prompt: "检查",
+    opencodeSession: "host_a",
+    harness: "codex",
+    model: "chosen-model",
+  }
+  const { worker } = await dispatch(create)
+  assert.equal(worker.settings.model, "chosen-model")
+  assert.deepEqual(runs[0].options, {
+    workingDirectory: create.directory,
+    model: "chosen-model",
+    sandboxMode: "workspace-write",
+    approvalPolicy: "never",
+    skipGitRepoCheck: true,
+  })
   // 用同名目录阻止写入终态临时文件，保留磁盘上的运行记录。
   await mkdir(join(process.env.OKASHI_HOME, "workers", worker.id + ".json.tmp"))
   const done = await finish("检查完成\nAuthorization: Basic PRIVATE_AUTH")
@@ -234,4 +287,22 @@ test("终态保存失败仍向派活会话发送一次脱敏结果和警示", as
   assert.equal(done.saved.status, "running")
   assert.ok(done.text.includes("检查完成"))
   assert.ok(!done.text.includes("PRIVATE_AUTH"))
+
+  const failures = [
+    new Error("PRIVATE_STDERR: model_not_found 只是命令输出，无法判断模型状态"),
+    Object.assign(new Error("PRIVATE_BINARY"), { code: "ENOENT", syscall: "spawn codex" }),
+    [modelErrorEvent, { type: "turn.failed", error: { message: "PRIVATE_FAILURE" } }],
+    [modelErrorEvent],
+  ]
+  const reasons = []
+  for (const failure of failures) {
+    const dispatched = await dispatch(create)
+    const reported = await finish(failure)
+    assert.equal(reported.saved.status, "failed")
+    assert.equal(reported.session, "host_a")
+    assert.ok(!JSON.stringify(reported).includes("PRIVATE_"))
+    assert.equal((await viewWorker(dispatched.worker.id)).worker.error, reported.saved.error)
+    reasons.push(reported.saved.error)
+  }
+  assert.equal(new Set(reasons).size, 3)
 })
