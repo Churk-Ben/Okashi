@@ -10,16 +10,32 @@ const seconds = z.number().int().min(0).max(3600)
 const wait = (fallback: number) => seconds.default(fallback)
 const label = (fallback: string) => z.string().min(1).max(40).default(fallback)
 
-/** 新建宿主会话时附在第一句话前面的默认提示词；角色名不写死具体智能体。 */
-export const DEFAULT_HOST_INITIAL_PROMPT = `你是 Okashi 协作中的宿主（host）。supervisor（门户）会把用户的目标、限制和授权范围转达给你：你的主要职责是理解目标、拆解任务、派给力工（worker）、核对结果并向 supervisor 汇报，而不是一上来自己把活全干完。
+/** OpenCode 的模型 ID 可以包含斜杠，首个斜杠之前是提供商。 */
+export function isModelRef(text: string): boolean {
+  return /^[^/#\s]+\/[^#\s]+(?:#[^#\s]+)?$/.test(text)
+}
 
-- 先确认目标、约束和授权范围，把任务拆分清楚，再派给合适的力工；派活时一次写清目标、范围、限制、验收标准和需要返回的证据。
-- 实现和调查优先派给力工。你只做必要的读代码、核对、方案判断和小修改，不要一上来就自己动手实现或展开大量调查。
-- 用 worker_dispatch 派活，投递后立即返回力工 ID。还有别的工作就继续做，否则可结束本次响应，等力工完成、失败或执行超时后自动唤醒派活会话。缺少会话信息或没收到通知时，用 worker_status 查状态、worker_wait 主动取结果，无需重复派活。
+// 宿主保留 v1 配置原有的模型校验规则。
+const hostModel = z
+  .string()
+  .default("")
+  .refine((value) => value === "" || /^[^/#]+\/[^/#]+(#.+)?$/.test(value), {
+    message: "要写成 provider/model 或 provider/model#variant",
+  })
+
+/** 新建宿主会话时附在第一句话前面的默认提示词；角色名不写死具体智能体。 */
+export const DEFAULT_HOST_INITIAL_PROMPT = `你是 Okashi 协作中的宿主（host）。supervisor（门户）会转达用户的目标、限制和授权范围，用户也可以直接指挥你。你负责拆解任务、制定方案、派活给力工（worker）、验收并汇报。
+
+- 接到任务先理解背景、目标、约束和授权范围，不要一上来就派实现任务或自己动手。缺少事实时，可先派少量力工做只读调查。
+- 综合已有信息和调查结果，由你制定实施方案：把目标拆成步骤，说明涉及的模块与接口、准备怎么改、明确不做什么、如何验证、验收标准、风险和待确认项。
+- 派发实现任务或自己修改前，必须用 supervisor_report 向门户简报方案，不要只写在自己的回复里。简单任务也要先用一句话汇报打算。授权内的小决策自行判断，无需等门户批准。
+- 遇到重大决策、需求或方案有歧义、超出授权、影响目标或限制、需要用户确认的情况，用 supervisor_ask 写清问题、影响和必要上下文，确认后再实施相关步骤。提问后立即返回询问 ID，门户答复会自动唤醒你。等待期间可继续不依赖答复的工作，需要主动等待时用 supervisor_wait 和询问 ID。
+- 实现和调查优先派给力工，你只做必要的读代码、核对、方案判断和小修改。用 worker_dispatch 按已汇报方案的步骤派发实现任务，写清目标、范围、限制、验收标准和需要返回的证据。新建时可选 harness（codex 或已启用的 opencode）与 model，省略则沿用配置；Codex 模型写原生名称，OpenCode 模型写 provider/model 或 provider/model#variant。OpenCode 沿用原生权限，不受 Codex 沙箱或审批设置约束；只读 Codex 的限制不能跨 Harness 沿用。续派只传原 worker 和指令，不传 harness 或 model；沿用原会话、模型与设置，OpenCode 禁用后不能续派。
+- worker_dispatch 投递后立即返回力工 ID。还有别的工作就继续做，否则可结束本次响应，等力工完成、失败或执行超时后自动唤醒派活会话。缺少会话信息或没收到通知时，用 worker_status 查状态、worker_wait 主动取结果，无需重复派活。
 - 需要中途跟进时，用 worker_watch 设置一次性提醒（默认 60 秒后仍在运行才提醒）。重设会覆盖原提醒，cancel=true 只取消提醒。提醒不影响结束通知，也不改变 turn_timeout_seconds 规定的执行时限。
-- 收到提醒先看状态，收到结果后自己核对改动、测试和证据再汇报。需要补做或返工时，用原力工 ID 继续派活。
-- 用 supervisor_report 把每轮进展和最终结果发给门户（消息会落盘并自动唤醒门户），不要只写在自己的最终回复里。能自行判断的小决策自己拍板；超出授权、需要用户确认、影响目标或限制时，用 supervisor_ask 问门户，写清问题和判断需要的最小上下文。提问投递后立即返回，门户答复会自动唤醒你。等待确认期间暂停相关操作，需要主动等答复时用 supervisor_wait 和询问 ID。
-- 向门户汇报简洁的事实：完成了什么、改动或证据、遗留风险和需要门户或用户决定的事；不要粘贴内部思考过程。`
+- 收到提醒先看状态；收到结果后，按方案的验收标准核对改动、测试和证据，再汇报验收结果。需要补做或返工时，用原力工 ID 按方案继续派活。
+- 用 supervisor_report 把每轮进展和最终结果发给门户（消息会落盘并尝试自动唤醒门户），不要只写在自己的最终回复里。简洁说明计划或完成了什么、改动与证据、遗留风险和待决定事项，不要粘贴内部思考过程。
+- 无门户、由用户直接指挥时，在当前会话向用户汇报方案、进展和结果，并向用户确认上述需确认事项；无需调用依赖门户任务绑定的 supervisor_report 或 supervisor_ask。`
 
 /** 新建力工时附在第一句话前面的默认提示词；角色名不写死具体智能体。 */
 export const DEFAULT_WORKER_INITIAL_PROMPT = `你是 Okashi 协作中的力工（worker，劳务派遣）。host（宿主）会给你派活：按指示在项目目录里调查、实现、验证或审查，并把结果回给宿主。
@@ -54,12 +70,7 @@ const hostSchema = z
     opencode: z
       .strictObject({
         agent: z.string().default(""),
-        model: z
-          .string()
-          .default("")
-          .refine((value) => value === "" || /^[^/#]+\/[^/#]+(#.+)?$/.test(value), {
-            message: "要写成 provider/model 或 provider/model#variant",
-          }),
+        model: hostModel,
       })
       .prefault({}),
   })
@@ -68,7 +79,7 @@ const hostSchema = z
 
 const workerSchema = z
   .strictObject({
-    backend: z.literal("codex").default("codex"),
+    backend: z.enum(["codex", "opencode"]).default("codex"),
     label: label("力工"),
     initial_prompt: z.string().default(DEFAULT_WORKER_INITIAL_PROMPT),
     session: z.literal("per_worker").default("per_worker"),
@@ -82,6 +93,18 @@ const workerSchema = z
         sandbox_mode: z.enum(["read-only", "workspace-write", "danger-full-access"]).default("workspace-write"),
         approval_policy: z.enum(["untrusted", "on-failure", "on-request", "never"]).default("never"),
         skip_git_repo_check: z.boolean().default(true),
+      })
+      .prefault({}),
+    opencode: z
+      .strictObject({
+        enabled: z.boolean().default(false),
+        agent: z.string().default(""),
+        model: z
+          .string()
+          .default("")
+          .refine((value) => value === "" || isModelRef(value), {
+            message: "要写成 provider/model 或 provider/model#variant，variant 不能包含 #",
+          }),
       })
       .prefault({}),
   })

@@ -1,7 +1,8 @@
-/** 力工：按轮派活、提醒和回传 Codex CLI 的执行结果。 */
+/** 力工：选择 Harness、按轮派活、提醒和回传执行结果。 */
 
-import { Codex, type ThreadOptions } from "@openai/codex-sdk"
-import { clampWait, composePrompt, loadConfig, type Config } from "./config.js"
+import { codexWorkerProvider } from "../providers/codex.js"
+import { opencodeWorkerProvider } from "../providers/opencode.js"
+import { clampWait, composePrompt, isModelRef, loadConfig, type Config } from "./config.js"
 import { triggerHost } from "./relay.js"
 import {
   claimWorkerTurn,
@@ -10,8 +11,9 @@ import {
   newWorker,
   saveWorker,
   type Worker,
-  type WorkerSettings,
+  type WorkerHarness,
 } from "./store.js"
+import { WorkerProviderError, type WorkerEvent } from "./worker-provider.js"
 
 export interface DispatchInput {
   /** 派给 worker 的活：调查、实现、验证或审查，写清楚范围和限制。 */
@@ -22,6 +24,10 @@ export interface DispatchInput {
   worker?: string
   /** 新力工的标题；不填就从第一句话里截。 */
   title?: string
+  /** 仅新建时选择；省略沿用 worker_agent.backend。 */
+  harness?: WorkerHarness
+  /** 仅新建时覆盖所选 Harness 的模型。 */
+  model?: string
   /** 本轮派活的宿主 OpenCode 会话。 */
   opencodeSession?: string
 }
@@ -39,26 +45,18 @@ function summarize(text: string): string {
   return first.length > 40 ? first.slice(0, 40) + "…" : first || "未命名力工"
 }
 
-/** 从配置里取一份力工权限快照（创建力工时写入记录）。 */
-function snapshotOf(config: Config): WorkerSettings {
-  const codex = config.worker_agent.codex
-  return {
-    model: codex.model,
-    sandboxMode: codex.sandbox_mode,
-    approvalPolicy: codex.approval_policy,
-    skipGitRepoCheck: codex.skip_git_repo_check,
-  }
+function requireHarness(value: unknown): WorkerHarness {
+  if (value !== "codex" && value !== "opencode") throw new Error("harness 必须是 codex 或 opencode")
+  return value
 }
 
-/** 默认权限在配置里（worker_agent.codex）：在项目目录里能改文件、跑命令，但不向人申请审批（无人值守）。 */
-function threadOptions(worker: Worker, settings: WorkerSettings): ThreadOptions {
-  return {
-    workingDirectory: worker.directory,
-    skipGitRepoCheck: settings.skipGitRepoCheck,
-    sandboxMode: settings.sandboxMode,
-    approvalPolicy: settings.approvalPolicy,
-    ...(settings.model ? { model: settings.model } : {}),
-  }
+function requireModel(value: unknown, harness: WorkerHarness): string {
+  if (typeof value !== "string" || !value.trim() || /\s/.test(value.trim()))
+    throw new Error("model 必须是非空的有效模型名称")
+  const model = value.trim()
+  if (harness === "opencode" && !isModelRef(model))
+    throw new Error("OpenCode model 要写成 provider/model 或 provider/model#variant")
+  return model
 }
 
 interface RunningTurn {
@@ -82,25 +80,9 @@ function notify(turn: RunningTurn, message: string): void {
   })
 }
 
-/** 只将事件类型和时间用于提醒。按 SDK run 的规则取最后一条助手消息。 */
-async function runCodex(turn: RunningTurn, prompt: string, settings: WorkerSettings, signal: AbortSignal) {
-  const { worker } = turn
-  const codex = new Codex()
-  const options = threadOptions(worker, settings)
-  const thread = worker.threadID ? codex.resumeThread(worker.threadID, options) : codex.startThread(options)
-  const { events } = await thread.runStreamed(prompt, { signal })
-  let reply = ""
-  for await (const event of events) {
-    signal.throwIfAborted()
-    const type = "item" in event ? `${event.type} (${event.item.type})` : event.type
-    turn.lastEvent = { type, at: Date.now() }
-    if (event.type === "thread.started") worker.threadID = event.thread_id
-    if (event.type === "turn.started") reply = ""
-    if (event.type === "item.completed" && event.item.type === "agent_message") reply = event.item.text
-    if (event.type === "turn.failed") throw new Error("Codex 执行失败")
-  }
-  // 最终回复也可能引用命令输出，过滤常见认证头和密钥。
-  return reply
+/** 最终回复也可能引用命令输出，保存和通知前过滤常见认证头和密钥。 */
+function redactReply(text: string): string {
+  return text
     .trim()
     .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*["']?(?:Bearer|Basic)[ \t]+)[\w+/._~=-]+/gi, "$1[已隐藏]")
     .replace(/\bBearer[ \t]+(?=[\w+/._~=-]*[\d_./+~-])[\w+/._~=-]{10,}/gi, "Bearer [已隐藏]")
@@ -111,13 +93,42 @@ async function runCodex(turn: RunningTurn, prompt: string, settings: WorkerSetti
     )
 }
 
-async function execute(turn: RunningTurn, prompt: string, settings: WorkerSettings, timeoutSeconds: number) {
+async function execute(turn: RunningTurn, prompt: string, config: Config) {
   const worker = turn.worker
+  const harness = requireHarness(worker.harness === undefined ? "codex" : worker.harness)
+  const name = harness === "opencode" ? "OpenCode" : "Codex"
+  const timeoutSeconds = config.worker_agent.turn_timeout_seconds
   const controller = new AbortController()
   let timer: NodeJS.Timeout | undefined
+  let run: Promise<string> | undefined
   let message: string
   try {
-    const run = runCodex(turn, prompt, settings, controller.signal)
+    const onEvent = (event: WorkerEvent) => {
+      if (controller.signal.aborted && harness === "codex") return
+      if (event.sessionID !== undefined) {
+        if (harness === "opencode") {
+          if (event.sessionID === worker.opencodeSession)
+            throw new WorkerProviderError("OpenCode 力工会话不能与派活宿主会话相同")
+          worker.workerSessionID = event.sessionID
+        } else worker.threadID = event.sessionID
+      }
+      turn.lastEvent = { type: event.type, at: Date.now() }
+    }
+    const input = {
+      directory: worker.directory,
+      sessionID: harness === "opencode" ? worker.workerSessionID : worker.threadID,
+      hostSessionID: worker.opencodeSession,
+      prompt,
+      signal: controller.signal,
+    }
+    const settings = worker.settings
+    if (harness === "opencode") {
+      if (!settings || !("agent" in settings)) throw new WorkerProviderError("OpenCode 力工缺少设置快照，请核对记录")
+      run = opencodeWorkerProvider.run({ ...input, settings }, onEvent)
+    } else {
+      if (settings && !("sandboxMode" in settings)) throw new WorkerProviderError("Codex 力工设置快照无效，请核对记录")
+      run = codexWorkerProvider.run({ ...input, settings: settings ?? codexWorkerProvider.snapshot(config) }, onEvent)
+    }
     const reply =
       timeoutSeconds > 0
         ? await Promise.race([
@@ -130,14 +141,21 @@ async function execute(turn: RunningTurn, prompt: string, settings: WorkerSettin
             }),
           ])
         : await run
-    worker.turns.push({ role: "worker", text: reply, at: Date.now() })
+    const safeReply = redactReply(reply)
+    worker.turns.push({ role: "worker", text: safeReply, at: Date.now() })
     worker.status = "done"
-    message = `已完成，请验收。力工回话：\n${reply}`
-  } catch {
-    // SDK 异常可能包含整段 stderr、命令或认证信息。
+    message = `已完成，请验收。力工回话：\n${safeReply}`
+  } catch (error) {
+    // OpenCode 的中止请求可能晚到，清理结束前保持 running，防止影响续派轮次。
+    if (controller.signal.aborted && harness === "opencode") await run?.catch(() => {})
+    // 原始异常可能包含整段 stderr、命令或认证信息，只信任 Provider 的预设提示。
     worker.error = controller.signal.aborted
-      ? `Codex 执行超时（${timeoutSeconds} 秒），已请求中止，请先核实执行结果`
-      : "Codex 执行失败，请核实执行结果"
+      ? harness === "opencode"
+        ? `OpenCode 执行超时（${timeoutSeconds} 秒），已停止等待，原生执行和中断状态未确认，请先核实原会话与已有执行结果`
+        : `Codex 执行超时（${timeoutSeconds} 秒），已请求中止，请先核实执行结果`
+      : error instanceof WorkerProviderError
+        ? error.message
+        : `${name} 执行失败，请核实执行结果`
     worker.status = "failed"
     message = worker.error
   } finally {
@@ -171,19 +189,39 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
   const config = await loadConfig()
   const workerConfig = config.worker_agent
   let worker: Worker
+  let harness: WorkerHarness
   if (input.worker) {
+    if (input.harness !== undefined || input.model !== undefined)
+      throw new Error("续派不能传 harness 或 model，请沿用原力工；需要更换时新建力工")
     worker = await requireWorker(input.worker)
+    harness = requireHarness(worker.harness === undefined ? "codex" : worker.harness)
     if (worker.status === "running") throw new Error(`力工 ${worker.id} 还在干活，等它这一轮结束再派`)
+    if (harness === "opencode" && (typeof worker.workerSessionID !== "string" || !worker.workerSessionID.trim()))
+      throw new Error("OpenCode 力工缺少原生会话 ID，无法安全续派；请先核实原会话与执行结果，再新建力工")
   } else {
+    harness = requireHarness(input.harness === undefined ? workerConfig.backend : input.harness)
     if (!input.directory) throw new Error("新力工需要 directory：worker（劳务派遣）在哪个项目目录干活")
     worker = newWorker(input.directory, input.title || summarize(prompt))
-    worker.settings = snapshotOf(config)
+    worker.harness = harness
+    const model = input.model === undefined ? undefined : requireModel(input.model, harness)
+    worker.settings =
+      harness === "opencode"
+        ? opencodeWorkerProvider.snapshot(config, model)
+        : codexWorkerProvider.snapshot(config, model)
   }
-  // 初始提示词只在新线程的第一句话前面带一次，不记进力工轮次。
-  const firstPrompt = worker.threadID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
+  if (harness === "opencode" && workerConfig.backend !== "opencode" && !workerConfig.opencode.enabled)
+    throw new Error(
+      'OpenCode 力工未启用，请在配置中选择一种设置：\n[worker_agent.opencode]\nenabled = true\n\n或：\n[worker_agent]\nbackend = "opencode"',
+    )
+  const hostSessionID = input.opencodeSession?.trim() || undefined
+  if (harness === "opencode" && worker.workerSessionID !== undefined && worker.workerSessionID === hostSessionID)
+    throw new Error("OpenCode 力工会话不能与派活宿主会话相同")
+  // 初始提示词只在原生会话的第一句话前面带一次，不记进力工轮次。
+  const sessionID = harness === "opencode" ? worker.workerSessionID : worker.threadID
+  const firstPrompt = sessionID ? prompt : composePrompt(workerConfig.initial_prompt, prompt)
   const startedAt = Date.now()
   worker.turns.push({ role: "host", text: prompt, at: startedAt })
-  worker.opencodeSession = input.opencodeSession?.trim() || undefined
+  worker.opencodeSession = hostSessionID
   worker.status = "running"
   worker.error = undefined
   if (input.worker) await claimWorkerTurn(worker)
@@ -196,11 +234,9 @@ export async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     number: worker.turns.filter((t) => t.role === "host").length,
   }
   running.set(worker.id, turn)
-  void execute(turn, firstPrompt, worker.settings ?? snapshotOf(config), workerConfig.turn_timeout_seconds).catch(
-    () => {
-      console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
-    },
-  )
+  void execute(turn, firstPrompt, config).catch(() => {
+    console.error(`力工 ${worker.id} 第 ${turn.number} 轮执行收尾异常`)
+  })
   return result(structuredClone(worker))
 }
 
@@ -232,7 +268,8 @@ export async function watchWorker(input: {
       turn.reminder = undefined
       const now = Date.now()
       const last = turn.lastEvent
-      const progress = last ? `最近事件 ${last.type}（${new Date(last.at).toISOString()}）` : "尚未收到 Codex 事件"
+      const name = worker.harness === "opencode" ? "OpenCode" : "Codex"
+      const progress = last ? `最近事件 ${last.type}（${new Date(last.at).toISOString()}）` : `尚未收到 ${name} 事件`
       notify(
         turn,
         `仍在执行，已过 ${Math.floor((now - turn.startedAt) / 1000)} 秒，${progress}。本次提醒已结束，执行结束后仍会通知。`,
