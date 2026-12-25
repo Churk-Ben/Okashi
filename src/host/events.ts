@@ -8,6 +8,7 @@ interface TaskEvent {
   at: number
   question?: Question
   reply?: string
+  replySource?: "report" | "native"
 }
 
 export async function readEvent(task: Task, after?: string) {
@@ -18,7 +19,14 @@ export async function readEvent(task: Task, after?: string) {
   const events: TaskEvent[] = []
   for (let index = turn + 1; index < task.turns.length; index++) {
     const item = task.turns[index]
-    if (item.role === "host") events.push({ cursor: prefix + index, event: item.event, at: item.at, reply: item.text })
+    if (item.role === "host")
+      events.push({
+        cursor: prefix + index,
+        event: item.event,
+        at: item.at,
+        reply: item.text,
+        replySource: item.replySource,
+      })
   }
   for (const question of await listQuestions()) {
     if (question.taskID !== task.id) continue
@@ -39,5 +47,10 @@ export async function readEvent(task: Task, after?: string) {
     if (index < 0 && after !== start) throw new SafeError("游标与当前任务或轮次不匹配，请不带 after 重新查看")
     next = events.slice(index + 1).find((item) => !item.question || item.question.status === "waiting")
   }
-  return { cursor: next?.cursor ?? after ?? start, question: next?.question, reply: next?.reply }
+  return {
+    cursor: next?.cursor ?? after ?? start,
+    question: next?.question,
+    reply: next?.reply,
+    replySource: next?.replySource,
+  }
 }
