@@ -1,0 +1,78 @@
+/** 宿主询问门户：先保存问题，再按等待登记决定是否投递唤醒。 */
+
+import { clampWait } from "../infra/validation.js"
+import type { SupervisorDelivery } from "../supervisor/api.js"
+import { findTask } from "./reports.js"
+import { createQuestion, loadQuestion, newQuestion, type Question } from "./store.js"
+
+export interface AskInput {
+  /** 要问 supervisor 的具体问题，带上判断需要的最小上下文。 */
+  question: string
+  /** host 所在的会话 ID；MCP 调用时会自动带上，用来找任务。 */
+  hostSessionID?: string
+  /** 直接指定任务；不填就按宿主会话找。 */
+  task?: string
+}
+
+export interface AskResult {
+  question: Question
+  answer?: string
+  waiting: boolean
+  /** 投 trigger 失败时的原因；问题已经落盘，可以让门户之后用 okashi_wait 查看。 */
+  triggerError?: string
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function createQuestions(
+  delivery: SupervisorDelivery,
+  loadWait: () => Promise<{ wait_seconds: number; max_wait_seconds: number }>,
+) {
+  /** 等某个询问的答复，超时后仍可凭询问 ID 取回。 */
+  async function waitAnswer(questionID: string, waitSeconds?: number): Promise<AskResult> {
+    const options = await loadWait()
+    const deadline = Date.now() + clampWait(waitSeconds, options.wait_seconds, options.max_wait_seconds) * 1000
+    for (;;) {
+      const question = await loadQuestion(questionID)
+      if (!question) throw new Error(`没有这个询问：${questionID}`)
+      if (question.status === "answered") return { question, answer: question.answer ?? "", waiting: false }
+      if (question.status === "failed") throw new Error(`supervisor 没回上来：${question.error ?? "未知原因"}`)
+      if (Date.now() >= deadline) return { question, waiting: true }
+      await sleep(200)
+    }
+  }
+
+  async function askSupervisor(input: AskInput): Promise<AskResult> {
+    const text = input.question.trim()
+    if (!text) throw new Error("question 不能是空的")
+
+    const task = await findTask(input)
+    if (!task)
+      throw new Error("找不到对应的 Okashi 任务：确认这是 supervisor 通过 okashi_delegate 转来的活，或者直接给 task")
+    if (!task.supervisorSession)
+      throw new Error("这个任务没记下 supervisor 父会话：请 supervisor 调 okashi_delegate 时带上 supervisor_session")
+
+    const question = newQuestion(task.id, task.supervisorSession, text)
+    await createQuestion(question)
+
+    let triggerError: string | undefined
+    // 门户正在 okashi_wait 里等时，由等待方直接带回询问，避免重复唤醒。
+    if (task.waitingSince === undefined) {
+      try {
+        await delivery.deliverQuestion({
+          sessionID: task.supervisorSession,
+          taskID: task.id,
+          title: task.title,
+          questionID: question.id,
+          question: question.question,
+        })
+      } catch (error) {
+        triggerError = (error as Error).message
+      }
+    }
+
+    return { question, waiting: true, triggerError }
+  }
+
+  return { askSupervisor, waitAnswer }
+}

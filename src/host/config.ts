@@ -51,6 +51,8 @@ export const hostSchema = z
   .transform(({ reply_wait_seconds, ...config }) => config)
   .prefault({})
 
+export type HostConfig = z.infer<typeof hostSchema>
+
 /** "provider/model" 或 "provider/model#variant" → OpenCode 的 Model.Ref；空串表示跟随 OpenCode 自己的配置。 */
 export function parseModelRef(text: string): { providerID: string; id: string; variant?: string } | undefined {
   if (!text) return undefined
