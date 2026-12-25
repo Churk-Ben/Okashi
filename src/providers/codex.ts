@@ -1,26 +1,10 @@
-/** Codex 力工 Provider：配置快照、线程选项和单轮事件流。 */
+/** Codex 适配：配置快照、SDK 线程选项和单轮事件流。 */
 
 import { Codex, type ThreadOptions } from "@openai/codex-sdk"
-import type { Config } from "./config.js"
-import type { WorkerSettings } from "./store.js"
+import type { WorkerProvider } from "../core/worker-provider.js"
 
-interface WorkerRunInput {
-  directory: string
-  threadID?: string
-  settings: WorkerSettings
-  prompt: string
-  signal: AbortSignal
-}
-
-/** 只向轮次管理方交付事件类型和线程 ID，不携带命令、输出或原始异常。 */
-interface WorkerEvent {
-  type: string
-  threadID?: string
-}
-
-export const codexWorkerProvider = {
-  /** 创建力工时保存快照；旧记录缺少快照时按当前配置执行。 */
-  snapshot(config: Config): WorkerSettings {
+export const codexWorkerProvider: WorkerProvider = {
+  snapshot(config) {
     const codex = config.worker_agent.codex
     return {
       model: codex.model,
@@ -30,10 +14,7 @@ export const codexWorkerProvider = {
     }
   },
 
-  async run(
-    { directory, threadID, settings, prompt, signal }: WorkerRunInput,
-    onEvent: (event: WorkerEvent) => void,
-  ): Promise<string> {
+  async run({ directory, threadID, settings, prompt, signal }, onEvent) {
     const codex = new Codex()
     const options: ThreadOptions = {
       workingDirectory: directory,

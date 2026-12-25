@@ -1,6 +1,6 @@
 /** 力工：按轮派活、提醒和回传 Codex CLI 的执行结果。 */
 
-import { codexWorkerProvider } from "./codex-worker-provider.js"
+import { codexWorkerProvider } from "../providers/codex.js"
 import { clampWait, composePrompt, loadConfig } from "./config.js"
 import { triggerHost } from "./relay.js"
 import {
