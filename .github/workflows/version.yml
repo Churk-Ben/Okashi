@@ -22,21 +22,18 @@ jobs:
         with:
           node-version: 24
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm build
-
-      # 发布准备先进入 main，回传前只提示，不阻断发版。
+      # 只比较 Git 中的发布数据，无需安装项目依赖。发布准备先进入 main，回传前只提示。
       - name: 对照 main 的包版本和发布说明
         shell: bash
         run: |
           version() {
-            git show "$1:package.json" | node -p "JSON.parse(require('node:fs').readFileSync(0,'utf8')).version"
+            git show "$1:package.json" | node -e '
+              const { version } = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+              if (typeof version !== "string" || !version) process.exit(1)
+              console.log(version)
+            '
           }
           main_version=$(version origin/main)
-          node dist/cli.js check-release "v$main_version"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             for branch in dev nightly; do
               if [[ "$(version origin/$branch)" != "$main_version" ]] || ! git diff --quiet origin/main "origin/$branch" -- CHANGELOG/releases; then
@@ -44,5 +41,9 @@ jobs:
               fi
             done
           else
+            if [[ "$(version HEAD)" != "$main_version" ]]; then
+              echo "::error::包版本与 main 不一致，请回传发布提交"
+              exit 1
+            fi
             git diff --exit-code origin/main HEAD -- CHANGELOG/releases
           fi
