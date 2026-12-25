@@ -11,6 +11,7 @@ import { promisify } from "node:util"
 
 const CONNECT_TIMEOUT_MS = 5000
 const REQUEST_TIMEOUT_MS = 5000
+const MAX_SCHEDULE_TEXT = 2000
 const execFileAsync = promisify(execFile)
 
 /** Miyu 的数据根，默认 ~/.miyu，和 Miyu 自己一样认 MIYU_HOME。 */
@@ -152,7 +153,12 @@ export async function sendMiyuMessage(sessionID: string, text: string, from = "o
 /** 平台会话（QQ、Telegram 等）不接受 session.send，改用 Miyu 的定时任务在下分钟给会话投一条消息把它叫醒。 */
 export async function scheduleMiyuMessage(sessionID: string, text: string): Promise<void> {
   const at = scheduleAt(new Date(Date.now() + 60_000))
-  await execFileAsync(miyuBin(), ["schedule", "add", "--session", sessionID, "--at", at, text], {
+  // 整个消息要作为一个命令行参数传给 miyu，不能超过系统的参数长度上限；完整内容已经落盘，可让门户自己用 Okashi 工具取。
+  const body =
+    text.length > MAX_SCHEDULE_TEXT
+      ? `${text.slice(0, MAX_SCHEDULE_TEXT)}\n\n（内容过长已截断，完整内容已落盘，请用 Okashi 工具查看。）`
+      : text
+  await execFileAsync(miyuBin(), ["schedule", "add", "--session", sessionID, "--at", at, body], {
     timeout: 10_000,
     windowsHide: true,
   })

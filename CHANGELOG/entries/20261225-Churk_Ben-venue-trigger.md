@@ -10,6 +10,7 @@
 - `triggerSupervisor` 在 `session.send` 因平台会话被拒时，改为调 `miyu schedule add --session <门户会话> --at <下一分钟> <trigger 文本>`，到点由 Miyu 把消息交给会话运行一轮来唤醒门户。其他错误仍按原样报给调用方。
 - 可用环境变量 `MIYU_BIN` 指定 miyu 可执行文件；未设置时 Windows 取 `%LOCALAPPDATA%\Programs\Miyu\current\miyu.exe`，其他情况用 PATH 里的 `miyu`。
 - 定时任务方式最多延迟一分钟，Miyu 核心停止期间错过的不补。任务记录和 `supervisorSession` 不变。
+- 作为命令行参数传给 miyu 的唤醒文本上限 2000 字符，超出时截断并提示用 Okashi 工具查看落盘的完整内容，避免大报告超出系统参数长度上限。
 
 ## 验证
 
