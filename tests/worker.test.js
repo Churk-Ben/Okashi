@@ -73,6 +73,8 @@ test("派活先保存原生身份，提醒及通知归本轮宿主，续派固�
   const a = host(),
     b = host()
   await assert.rejects(a.dispatch({ ...create, harness: "missing" }))
+  await assert.rejects(a.dispatch({ ...create, prompt: "Authorization: Basic PRIVATE_PROMPT" }))
+  assert.equal(runs.length, 0)
   const first = await a.dispatch(create)
   const worker = first.worker.id
   await runs[0].started.promise

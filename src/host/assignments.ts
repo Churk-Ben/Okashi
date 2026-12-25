@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto"
 import { realpath } from "node:fs/promises"
 import { isAbsolute } from "node:path"
+import { redact, rejectCredentials, SafeError } from "../infra/safety.js"
 import { clampWait, composePrompt } from "../infra/validation.js"
 import type { NotifyHost } from "./notify.js"
 import {
@@ -80,22 +81,9 @@ export function createAssignments(
     if (!hostSessionID || closing) return
     const text = `Okashi 力工 ${id} 第 ${turn.number} 轮（派活时间 ${turn.startedAt}，原生会话 ${sessionID ?? "尚未取得"}，自动通知，请宿主核对）：\n${message}`
     // 投递异常可能含服务端返回的敏感信息，只记录力工和轮次。
-    void triggerHost(hostSessionID, text).catch(() => {
+    void triggerHost(hostSessionID, redact(text)).catch(() => {
       console.error(`力工 ${id} 第 ${turn.number} 轮通知投递失败`)
     })
-  }
-
-  /** 最终回复也可能引用命令输出，保存和通知前过滤常见认证头和密钥。 */
-  function redactReply(text: string): string {
-    return text
-      .trim()
-      .replace(/(\bauthorization["']?[ \t]*[:=][ \t]*["']?(?:Bearer|Basic)[ \t]+)[\w+/._~=-]+/gi, "$1[已隐藏]")
-      .replace(/\bBearer[ \t]+(?=[\w+/._~=-]*[\d_./+~-])[\w+/._~=-]{10,}/gi, "Bearer [已隐藏]")
-      .replace(/\bsk-[a-zA-Z0-9_-]{16,}/g, "[已隐藏密钥]")
-      .replace(
-        /(\b(?:api[_-]?key|access[_-]?token|password|secret|token)["']?[ \t]*[:=][ \t]*["']?)(?=[\w+/._~=-]*\d)[\w+/._~=-]{16,}/gi,
-        "$1[已隐藏]",
-      )
   }
 
   async function execute(turn: RunningTurn, prompt: string, profile: AgentProfile, timeoutSeconds: number) {
@@ -134,7 +122,7 @@ export function createAssignments(
         },
       })
       if (signal.aborted) throw new WorkerExecutionError("取消期间原生执行已结束，请核实执行结果")
-      const safeReply = redactReply(reply)
+      const safeReply = redact(reply.trim())
       worker.turns.push({ role: "worker", text: safeReply, at: Date.now() })
       worker.status = "done"
       message = `已完成，请验收。力工回话：\n${safeReply}`
@@ -142,7 +130,7 @@ export function createAssignments(
       // 取消通知没有终态语义，必须等执行端给出收尾结论。
       worker.settlement =
         error instanceof WorkerExecutionError && !error.cleanupUnconfirmed ? "confirmed" : "unconfirmed"
-      const detail = error instanceof WorkerExecutionError ? error.message : "力工执行异常，请核实原生执行结果"
+      const detail = error instanceof WorkerExecutionError ? redact(error.message) : "力工执行异常，请核实原生执行结果"
       worker.error = signal.aborted && !closing ? `力工执行超时（${timeoutSeconds} 秒）。${detail}` : detail
       worker.status = "failed"
       message = `${worker.error}\n收尾状态：${worker.settlement === "confirmed" ? "已确认" : "未确认"}。${workerResumeBlocker(worker) ?? "请先核实已有执行结果，再决定是否续派"}`
@@ -176,41 +164,44 @@ export function createAssignments(
 
   async function requireWorker(id: string): Promise<Worker> {
     const worker = await loadWorker(id)
-    if (!worker) throw new Error(`没有这个力工：${id}`)
+    if (!worker) throw new SafeError(`没有这个力工：${id}`)
     return worker
   }
 
   async function dispatch(input: DispatchInput): Promise<DispatchResult> {
     const prompt = input.prompt.trim()
-    if (!prompt) throw new Error("prompt 不能是空的")
+    if (!prompt) throw new SafeError("prompt 不能是空的")
+    rejectCredentials(prompt, input.title)
     const workerConfig = await loadWorkerConfig()
-    if (closing) throw new Error("宿主正在关闭，不能派活")
+    if (closing) throw new SafeError("宿主正在关闭，不能派活")
     const previous = input.worker !== undefined ? await requireWorker(input.worker) : undefined
     if (previous) {
       if (input.harness !== undefined || input.model !== undefined)
-        throw new Error("续派不能传 harness 或 model，请沿用原力工；需要更换时新建力工")
+        throw new SafeError("续派不能传 harness 或 model，请沿用原力工；需要更换时新建力工")
       const blocker = workerResumeBlocker(previous)
-      if (blocker) throw new Error(blocker)
+      if (blocker) throw new SafeError(blocker)
     }
     const { agents, backend } = workerConfig
     if (!agents || !backend)
-      throw new Error("派活需要 version = 2 及显式启用的 worker_agent.agents 档案；旧权限设置无法自动迁移")
+      throw new SafeError("派活需要 version = 2 及显式启用的 worker_agent.agents 档案；旧权限设置无法自动迁移")
     const harness = previous?.harness ?? input.harness ?? backend
     if (!Object.hasOwn(agents, harness) || !agents[harness].enabled)
-      throw new Error("所选 ACP 档案不存在或已禁用，请核对 worker_agent.agents")
+      throw new SafeError("所选 ACP 档案不存在或已禁用，请核对 worker_agent.agents")
     const directory = previous?.directory ?? input.directory
-    if (!directory || !isAbsolute(directory)) throw new Error("ACP 力工需要绝对项目目录")
-    const cwd = await realpath(directory)
+    if (!directory || !isAbsolute(directory)) throw new SafeError("ACP 力工需要绝对项目目录")
+    const cwd = await realpath(directory).catch(() => {
+      throw new SafeError("无法访问力工项目目录，请核对路径和权限")
+    })
     const worker = previous ?? newWorker(cwd, input.title || summarize(prompt))
     const profile = agents[harness]
     const digest = profileDigest(profile)
     if (previous && (cwd !== directory || previous.settings?.profileDigest !== digest))
-      throw new Error("原力工的目录或 ACP 档案已变更，不能续派；请恢复原设置或核实后另建")
+      throw new SafeError("原力工的目录或 ACP 档案已变更，不能续派；请恢复原设置或核实后另建")
     const model = previous?.settings?.model ?? input.model ?? profile.model
-    if (input.model !== undefined && !model.trim()) throw new Error("model 不能为空")
+    if (input.model !== undefined && !model.trim()) throw new SafeError("model 不能为空")
     const hostSessionID = input.hostSessionID?.trim() || undefined
     if (worker.workerSessionID !== undefined && worker.workerSessionID === hostSessionID)
-      throw new Error("力工会话不能与派活宿主会话相同")
+      throw new SafeError("力工会话不能与派活宿主会话相同")
     worker.protocol = "acp"
     worker.harness = harness
     worker.settings = { model, profileDigest: digest }
@@ -247,19 +238,19 @@ export function createAssignments(
     cancel?: boolean
   }): Promise<DispatchResult> {
     if (input.cancel !== undefined && input.afterSeconds !== undefined)
-      throw new Error("cancel 和 after_seconds 不能同时传")
+      throw new SafeError("cancel 和 after_seconds 不能同时传")
     const seconds = input.afterSeconds ?? 60
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400)
-      throw new Error("after_seconds 必须是 1 到 86400 的整数")
+      throw new SafeError("after_seconds 必须是 1 到 86400 的整数")
     const session = input.hostSessionID?.trim()
     // 同进程按调用顺序修改计时器，不让异步读取把取消和重设颠倒。
     const turn = running.get(input.worker)
     const worker = turn?.worker ?? (await requireWorker(input.worker))
     if (!session || session !== worker.hostSessionID)
-      throw new Error("缺少本轮派活会话或会话不匹配，请用 worker_wait 或 worker_status 核对")
+      throw new SafeError("缺少本轮派活会话或会话不匹配，请用 worker_wait 或 worker_status 核对")
     if (turn?.saving) await turn.saving
     if (worker.status !== "running") return result(structuredClone(worker))
-    if (!turn) throw new Error("本进程没有这一轮执行，请用 worker_wait 或 worker_status 核对")
+    if (!turn) throw new SafeError("本进程没有这一轮执行，请用 worker_wait 或 worker_status 核对")
     clearTimeout(turn.reminder)
     turn.reminder = undefined
     if (!input.cancel) {
@@ -288,11 +279,11 @@ export function createAssignments(
         await sleep(Math.min(300, Math.max(1, deadline - Date.now())))
         worker = await requireWorker(workerID)
         if (worker.turns.findLastIndex((t) => t.role === "host") !== index)
-          throw new Error("力工已续派，请用 worker_status 核对当前轮次")
+          throw new SafeError("力工已续派，请用 worker_status 核对当前轮次")
       }
     }
     if (worker.status === "failed")
-      throw new Error(
+      throw new SafeError(
         `worker 这轮失败了：${worker.error ?? "未知错误"}\n${workerResumeBlocker(worker) ?? "本轮收尾已确认，请先核实已有执行结果再续派"}`,
       )
     return result(worker)
@@ -306,7 +297,7 @@ export function createAssignments(
 
   async function viewWorker(workerID: string): Promise<WorkerView> {
     const worker = await loadWorker(workerID)
-    if (!worker) throw new Error(`没有这个力工：${workerID}`)
+    if (!worker) throw new SafeError(`没有这个力工：${workerID}`)
     const host = [...worker.turns].reverse().find((turn) => turn.role === "host")
     const workerTurn = [...worker.turns].reverse().find((turn) => turn.role === "worker")
     return { worker, lastPrompt: host?.text, lastReply: workerTurn?.text }
