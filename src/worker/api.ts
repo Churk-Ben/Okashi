@@ -1,54 +1,42 @@
-/** 力工 Provider 的内部契约：连接轮次管理与 Harness 适配。 */
-
-import type { z } from "zod"
-import type { createWorkerSchema } from "./config.js"
-
-export type WorkerConfig = z.infer<ReturnType<typeof createWorkerSchema>>
-
-export type WorkerHarness = "codex" | "opencode"
-
-/** 创建力工时保存权限设置，续派沿用。 */
-export interface WorkerSettings {
+/** 仅接受本地配置中已启用的档案；模型和选项使用 ACP 返回的标识。 */
+export interface AgentProfile {
+  command: string
+  args: string[]
+  enabled: boolean
   model: string
-  sandboxMode: "read-only" | "workspace-write" | "danger-full-access"
-  approvalPolicy: "untrusted" | "on-failure" | "on-request" | "never"
-  skipGitRepoCheck: boolean
+  options: Record<string, string>
 }
 
-export interface OpenCodeWorkerSettings {
-  agent: string
-  model: string
+/** 缺少 agents 的旧配置仅用于查询和等待。 */
+export interface WorkerConfig {
+  backend?: string
+  agents?: Record<string, AgentProfile>
+  label: string
+  initial_prompt: string
+  wait_seconds: number
+  max_wait_seconds: number
+  turn_timeout_seconds: number
 }
 
-export interface WorkerRunInput<S> {
+export interface ExecutionInput {
   directory: string
-  /** Provider 的原生会话，不是派活宿主会话。 */
+  profile: AgentProfile
   sessionID?: string
-  /** 仅供检查会话归属，不能交给模型。 */
-  hostSessionID?: string
-  settings: S
+  effective?: Record<string, string>
   prompt: string
   signal: AbortSignal
+  /** 新会话先保存 ID；投递前再次保存经核对的实际设置。 */
+  onSession(sessionID: string, effective?: Record<string, string>): Promise<void>
+  onProgress(event: string): void
 }
 
-/** 只向轮次管理方交付事件类型和线程 ID，不携带命令、输出或原始异常。 */
-export interface WorkerEvent {
-  type: string
-  sessionID?: string
+export interface WorkerExecutor {
+  run(input: ExecutionInput): Promise<string>
 }
 
-/** 首次原生会话身份须等待持久化；其余进度事件同步处理。 */
-export type WorkerEventHandler = (event: WorkerEvent) => void | Promise<void>
-
-export interface WorkerProvider<S> {
-  /** 创建力工时保存快照；旧记录缺少快照时按当前配置执行。 */
-  snapshot(config: WorkerConfig, model?: string): S
-  run(input: WorkerRunInput<S>, onEvent: WorkerEventHandler): Promise<string>
-}
-
-/** 仅接受 Provider 预设的安全提示；不得传入原始异常、命令或凭证。 */
-export class WorkerProviderError extends Error {
-  override name = "WorkerProviderError"
+/** 只能使用预设的安全诊断；无法确认原执行停止时须阻断续派。 */
+export class WorkerExecutionError extends Error {
+  override name = "WorkerExecutionError"
 
   constructor(
     message: string,
