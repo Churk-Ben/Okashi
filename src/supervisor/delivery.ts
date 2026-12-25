@@ -1,24 +1,28 @@
 /** 门户投递：格式化宿主汇报和提问，平台会话拒绝直发时回退到 Miyu 定时任务。 */
 
+import { redact, SafeError } from "../infra/safety.js"
 import type { SupervisorDelivery } from "./api.js"
-import { scheduleMiyuMessage, sendMiyuMessage } from "./client.js"
+import { MiyuPlatformSessionError, scheduleMiyuMessage, sendMiyuMessage } from "./client.js"
 
 /** 缺少父会话时拒绝投递；仅平台会话的直发限制允许回退。 */
 async function deliver(sessionID: string, text: string): Promise<void> {
   if (!sessionID) {
-    throw new Error(
+    throw new SafeError(
       "这个任务没记下 supervisor 父会话：请门户调 okashi_delegate 时带上 supervisor_session，宿主的消息才能自动唤醒门户",
     )
   }
   try {
-    await sendMiyuMessage(sessionID, text)
-  } catch (error) {
-    // QQ、Telegram 这类平台会话不让 session.send 直接发消息，改投一条 Miyu 定时任务把会话叫醒。
-    if (/平台会话不能直接发消息|venue_session/.test((error as Error).message)) {
-      await scheduleMiyuMessage(sessionID, text)
-      return
+    // 完整消息包含旧任务标题和其他记录字段，必须先脱敏再交给任一投递通道。
+    const body = redact(text)
+    try {
+      await sendMiyuMessage(sessionID, body)
+    } catch (error) {
+      if (!(error instanceof MiyuPlatformSessionError)) throw error
+      await scheduleMiyuMessage(sessionID, body)
     }
-    throw error
+  } catch (error) {
+    if (error instanceof SafeError) throw error
+    throw new SafeError("Miyu 消息投递失败，请核对门户连接与投递结果")
   }
 }
 
