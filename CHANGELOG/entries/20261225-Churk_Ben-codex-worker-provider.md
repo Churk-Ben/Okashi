@@ -2,7 +2,7 @@
 
 | 日期 | 贡献者 | 关联 Issue | 关联 PR |
 | --- | --- | --- | --- |
-| 2026-12-25 | Churk_Ben、Astra、Sol | [#18](https://github.com/Churk-Ben/Okashi/issues/18) | 待定 |
+| 2026-12-25 | Churk_Ben、Astra、Sol | [#18](https://github.com/Churk-Ben/Okashi/issues/18) | [#19](https://github.com/Churk-Ben/Okashi/pull/19) |
 
 ## 变更
 
