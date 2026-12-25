@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 
 export type TaskStatus = "open" | "running" | "replied" | "failed"
 export type WorkerStatus = "running" | "done" | "failed"
+export type WorkerHarness = "codex" | "opencode"
 
 export interface Turn {
   /** supervisor 是转给 host 的话，host 是 host 的回话，worker 是力工的回话。 */
@@ -41,18 +42,28 @@ export interface WorkerSettings {
   skipGitRepoCheck: boolean
 }
 
-/** 一个力工就是一段 Codex 会话（thread），归 host 管。 */
+/** OpenCode 力工创建时的设置快照，空值表示沿用原生默认。 */
+export interface OpenCodeWorkerSettings {
+  agent: string
+  model: string
+}
+
+/** 力工绑定独立的原生会话，归本轮派活的 host 管。 */
 export interface Worker {
   id: string
   title: string
   /** worker 干活的项目目录。 */
   directory: string
-  /** Codex thread ID；第一轮跑完后才有。 */
+  /** 缺省为 Codex，用于读取旧记录。 */
+  harness?: WorkerHarness
+  /** Codex 原生线程 ID，收到线程事件后写入。 */
   threadID?: string
+  /** OpenCode 力工的原生会话，与通知宿主会话分开保存。 */
+  workerSessionID?: string
   /** 仅绑定最近一次派活的宿主会话，续派时重新取值。 */
   opencodeSession?: string
-  /** 创建时的权限快照；旧记录没有就按当前配置。 */
-  settings?: WorkerSettings
+  /** 创建时的设置快照；旧 Codex 记录没有就按当前配置。 */
+  settings?: WorkerSettings | OpenCodeWorkerSettings
   status: WorkerStatus
   /** 失败时给 host 看的原因。 */
   error?: string
@@ -184,7 +195,7 @@ export const loadWorker = (id: string) => loadRecord<Worker>("workers", id)
 export const saveWorker = (worker: Worker) => saveRecord("workers", worker)
 export const listWorkers = () => listRecords<Worker>("workers")
 
-/** 续派时跨进程互斥，持锁核对轮次，避免两次读取同一终态后重复启动 Codex。 */
+/** 续派时跨进程互斥，持锁核对轮次，避免两次读取同一终态后重复执行。 */
 export async function claimWorkerTurn(worker: Worker): Promise<void> {
   const path = recordPath("workers", worker.id)
   const lock = path + ".dispatch"
